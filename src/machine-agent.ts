@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import { WebSocket } from "ws";
 import { config } from "./config.ts";
+import { emitLocalActivity, localActivityEvent, type LocalActivityEvent } from "./machine-activity.ts";
 import { loadDeviceIdentity } from "./device-identity.ts";
 import { browseDirectories, createFile, deleteFile, downloadFile, globFiles, grepFiles, inspectFiles, listFiles, machineFileRoots, previewDiff, readFile, searchFiles, writeFile, type FileEdit, type NarrowPolicy } from "./local-files.ts";
 import { runCommand, runCommandInternal, type StreamCallbacks } from "./local-shell.ts";
@@ -51,6 +52,8 @@ interface AgentExecProgressMessage {
     requestId: string;
     stdoutChunk?: string;
     stderrChunk?: string;
+    /** Correlação aditiva com a atividade aberta no backend — nunca carrega command/payload/saída. */
+    activityId?: string;
 }
 
 interface AgentExecBackgroundResultMessage {
@@ -61,7 +64,7 @@ interface AgentExecBackgroundResultMessage {
     error?: string;
 }
 
-type AgentClientMessage = AgentRegisterMessage | AgentExecResultMessage | AgentExecProgressMessage | AgentExecBackgroundResultMessage;
+type AgentClientMessage = AgentRegisterMessage | AgentExecResultMessage | AgentExecProgressMessage | LocalActivityEvent | AgentExecBackgroundResultMessage;
 
 interface AgentExecRequest {
     type: "exec";
@@ -70,6 +73,8 @@ interface AgentExecRequest {
     payload: unknown;
     /** Se true, o cliente DEVE emitir `exec-progress` eventos durante a execução (streaming). */
     stream?: boolean;
+    /** Id estável da atividade já aberta no backend; o cliente apenas devolve este valor nos eventos. */
+    activityId?: string;
 }
 
 /**
@@ -83,6 +88,8 @@ interface AgentExecBackgroundRequest {
     jobId: string;
     capability: string;
     payload: unknown;
+    /** Id estável da atividade aberta no backend (ausente em backend antigo). */
+    activityId?: string;
 }
 
 /** Keepalive do gateway (machines.gateway.ts) — respondido com `{type: "pong"}`. */
@@ -243,22 +250,28 @@ function dispatchCapability(capability: string, payload: unknown): unknown | Pro
 }
 
 async function handleExec(message: AgentExecRequest, socket: WebSocket, localSkills?: LocalSkillsManagementProvider): Promise<AgentClientMessage> {
+    // Atividade real da operação local: o cliente só reporta o ciclo de vida. O backend correlaciona
+    // com o turno pelo `requestId` e escolhe o texto humanizado — aqui NÃO há command/payload/saída.
+    const activityId = message.activityId ?? `${message.requestId}:local`;
+    emitLocalActivity(socket, localActivityEvent({ requestId: message.requestId }, activityId, "running"));
     try {
+        let result: unknown;
         if (message.capability === LOCAL_SKILLS_CAPABILITY) {
-            return handleLocalSkillsExec(message.requestId, message.payload, localSkills);
-        }
-        if (message.capability === "shell") {
+            result = await handleLocalSkillsExec(message.requestId, message.payload, localSkills);
+        } else if (message.capability === "shell") {
             const { command, cwd } = message.payload as { command: string; cwd?: string };
             const shouldStream = message.stream === true;
 
             if (shouldStream) {
-                // Streaming mode: emit progress events during execution
+                // Streaming mode: emit progress events during execution. `activityId` viaja junto
+                // apenas como chave de correlação — o conteúdo dos chunks NÃO entra na atividade.
                 const callbacks: StreamCallbacks = {
                     onStdoutChunk: (chunk) => {
                         if (socket.readyState === socket.OPEN) {
                             socket.send(JSON.stringify({
                                 type: "exec-progress",
                                 requestId: message.requestId,
+                                activityId,
                                 stdoutChunk: chunk,
                             } satisfies AgentExecProgressMessage));
                         }
@@ -268,34 +281,45 @@ async function handleExec(message: AgentExecRequest, socket: WebSocket, localSki
                             socket.send(JSON.stringify({
                                 type: "exec-progress",
                                 requestId: message.requestId,
+                                activityId,
                                 stderrChunk: chunk,
                             } satisfies AgentExecProgressMessage));
                         }
                     },
                 };
-                const result = await runCommandInternal(command, cwd, TIMEOUT_MS, callbacks);
-                return { type: "exec-result", requestId: message.requestId, ok: true, result };
+                result = await runCommandInternal(command, cwd, TIMEOUT_MS, callbacks);
+            } else {
+                result = await runCommand(command, cwd);
             }
-
-            const result = await runCommand(command, cwd);
-            return { type: "exec-result", requestId: message.requestId, ok: true, result };
+        } else {
+            result = await dispatchCapability(message.capability, message.payload);
         }
-        return { type: "exec-result", requestId: message.requestId, ok: true, result: await dispatchCapability(message.capability, message.payload) };
+        emitLocalActivity(socket, localActivityEvent({ requestId: message.requestId }, activityId, "completed"));
+        return { type: "exec-result", requestId: message.requestId, ok: true, result };
     } catch (err) {
+        // Mensagem de erro NUNCA é enviada como atividade — pode conter caminho/credencial.
+        emitLocalActivity(socket, localActivityEvent({ requestId: message.requestId }, activityId, "failed"));
         return { type: "exec-result", requestId: message.requestId, ok: false, error: err instanceof Error ? err.message : String(err) };
     }
 }
 
 /** Mesma lógica de `handleExec`, mas com o teto de tempo bem maior de `config.backgroundShellTimeoutMinutes` — quem chama NUNCA dá `await` nisto no loop de mensagem principal (ver listener "message" abaixo). */
-async function handleExecBackground(message: AgentExecBackgroundRequest): Promise<AgentClientMessage> {
+async function handleExecBackground(message: AgentExecBackgroundRequest, socket: WebSocket): Promise<AgentClientMessage> {
+    const activityId = message.activityId ?? `${message.jobId}:background`;
+    const emit = (status: Parameters<typeof localActivityEvent>[2]) =>
+        emitLocalActivity(socket, localActivityEvent({ jobId: message.jobId }, activityId, status));
+    emit("running");
     try {
         if (message.capability !== "shell") {
+            emit("failed");
             return { type: "exec-background-result", jobId: message.jobId, ok: false, error: `capability desconhecida: "${message.capability}"` };
         }
         const { command, cwd } = message.payload as { command: string; cwd?: string };
         const result = await runCommand(command, cwd, config.backgroundShellTimeoutMinutes * 60_000);
+        emit("completed");
         return { type: "exec-background-result", jobId: message.jobId, ok: true, result };
     } catch (err) {
+        emit("failed");
         return { type: "exec-background-result", jobId: message.jobId, ok: false, error: err instanceof Error ? err.message : String(err) };
     }
 }
@@ -408,7 +432,7 @@ export function startMachineAgent(backendUrl: string, getAccessToken: () => Prom
                 // levar minutos; esperar aqui travaria este loop pra
                 // qualquer outra mensagem (inclusive um "exec" síncrono
                 // normal) enquanto ele roda.
-                handleExecBackground(message).then((response) => ws.send(JSON.stringify(response)));
+                handleExecBackground(message, ws).then((response) => { if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(response)); });
             }
         });
 
