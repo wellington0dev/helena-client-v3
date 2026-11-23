@@ -1,15 +1,23 @@
 import { WebSocket } from "ws";
+import { isWsTicket } from "../ws-ticket.ts";
 import type { EventHub } from "./event-hub.ts";
+import type { BackendNotificationFrame } from "../notifications/notification-service.ts";
 
 /**
- * UMA conexão com `/ws/chat-progress` do backend, repassada ao hub — N TUIs abertas não abrem N conexões
- * (hoje cada TUI abre a sua e reconecta sozinha). Reconexão com backoff exponencial aqui, no daemon.
- * Autentica com JWT de sessão, atualizado pelo daemon antes de cada handshake.
+ * UMA conexão com `/ws/chat-progress` do backend, repassada ao hub — N TUIs abertas não abrem N conexões.
+ * Reconexão com backoff exponencial aqui, no daemon.
+ *
+ * C02: a credencial da querystring é um TICKET de 60 s (`POST /auth/ws-ticket`, `purpose:"ws"`),
+ * nunca o JWT de sessão de 24 h. `getTicket` é injetado pelo daemon e a validação defensiva abaixo
+ * recusa qualquer token que não declare `purpose:"ws"` — um regresso acidental não vaza a sessão
+ * para access logs do backend/proxy.
  */
 export interface ProgressUpstreamOptions {
     backendUrl: string;
     hub: EventHub;
-    getToken: () => string | undefined | Promise<string | undefined>;
+    getTicket: () => string | undefined | Promise<string | undefined>;
+    /** C03: frame `notification` autenticado no mesmo WS; o daemon valida e reduz antes do SO. */
+    onNotification?: (frame: BackendNotificationFrame) => void;
     minDelayMs?: number;
     maxDelayMs?: number;
 }
@@ -25,14 +33,14 @@ export function startProgressUpstream(options: ProgressUpstreamOptions): { stop(
 
     async function connect(): Promise<void> {
         if (stopped) return;
-        let token: string | undefined;
-        try { token = await options.getToken(); } catch { token = undefined; }
-        if (!token) {
+        let ticket: string | undefined;
+        try { ticket = await options.getTicket(); } catch { ticket = undefined; }
+        if (!ticket || !isWsTicket(ticket)) {
             hub.setState("backend", "unauth");
             timer = setTimeout(connect, minDelay * 5);
             return;
         }
-        const url = `${options.backendUrl.replace(/^http/, "ws")}/ws/chat-progress?token=${encodeURIComponent(token)}`;
+        const url = `${options.backendUrl.replace(/^http/, "ws")}/ws/chat-progress?token=${encodeURIComponent(ticket)}`;
         socket = new WebSocket(url);
         socket.on("open", () => {
             attempt = 0;
@@ -44,6 +52,10 @@ export function startProgressUpstream(options: ProgressUpstreamOptions): { stop(
                 hub.publish("chat.progress", event);
                 // eventos de fim de tarefa também viram tipos próprios (entram no buffer de "perdidos")
                 if (event.type === "job_done") hub.publish(event.type, event);
+                if (event.type === "notification" && options.onNotification) {
+                    // O renderer NÃO recebe este frame diretamente: o serviço publica uma visão pública.
+                    options.onNotification(event as BackendNotificationFrame);
+                }
             } catch {
                 // frame inválido: ignora.
             }

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { runCommand } from "./local-shell.ts";
+import { runCommand, runCommandInternal, type StreamChunk } from "./local-shell.ts";
 
 test("runCommand: stdout/código de saída de um comando simples", async () => {
     const result = await runCommand("echo ola-mundo");
@@ -96,4 +96,62 @@ test("runCommand: timeoutMs customizado é respeitado (mais curto que o default 
 
     assert.ok(elapsedMs < 3000, `esperava matar o comando bem antes dos 5s reais, levou ${elapsedMs}ms`);
     assert.match(result.stderr, /excedeu o tempo limite \(0\.5s\)/);
+});
+
+test("runCommandInternal: AbortSignal cancela de verdade — processo morre e efeito posterior não acontece", async () => {
+    const marker = path.join(os.tmpdir(), `helena-shell-abort-${Date.now()}`);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 120);
+    const started = Date.now();
+    await assert.rejects(
+        runCommandInternal(`sleep 5; touch ${marker}`, undefined, 10_000, undefined, controller.signal),
+        /Operação cancelada/,
+    );
+    clearTimeout(timer);
+    assert.ok(Date.now() - started < 3000, "não esperou os 5s do comando");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(fs.existsSync(marker), false, "efeito colateral posterior ao abort não ocorreu");
+});
+
+test("runCommandInternal: streaming incremental usa offsets monotônicos e não duplica texto", async () => {
+    const chunks: StreamChunk[] = [];
+    const result = await runCommandInternal(
+        "printf a; sleep 0.15; printf b; sleep 0.15; printf c",
+        undefined,
+        5000,
+        { onStdoutChunk: (chunk) => chunks.push(chunk) },
+    );
+    assert.equal(result.code, 0);
+    assert.ok(chunks.length >= 2, "houve mais de um chunk incremental");
+    const text = chunks.map((chunk) => chunk.text).join("");
+    assert.equal(text, "abc", "nenhum trecho repetido nem perdido");
+    const offsets = chunks.filter((chunk) => chunk.text.length > 0).map((chunk) => chunk.offset);
+    assert.deepEqual(offsets, [...offsets].sort((a, b) => a - b), "offsets monotônicos");
+    assert.equal(new Set(offsets).size, offsets.length, "offsets únicos");
+});
+
+test("runCommandInternal: streaming interrompido por abort mantém offsets coerentes e rejeita", async () => {
+    const chunks: StreamChunk[] = [];
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 250);
+    await assert.rejects(
+        runCommandInternal(
+            "for i in 1 2 3 4 5 6 7 8 9 10; do printf x; sleep 0.2; done",
+            undefined,
+            5000,
+            { onStdoutChunk: (chunk) => chunks.push(chunk) },
+            controller.signal,
+        ),
+        /Operação cancelada/,
+    );
+    clearTimeout(timer);
+    const seen = chunks.map((chunk) => chunk.text).join("");
+    assert.ok(seen.length <= 10, "nenhum chunk repetido após a interrupção");
+    assert.ok(chunks.every((chunk) => Number.isFinite(chunk.offset) && chunk.offset >= 0));
+});
+
+test("runCommandInternal: falha de processo preserva stderr e código de saída", async () => {
+    const result = await runCommandInternal("echo deu-erro >&2; exit 7", undefined, 5000, undefined, new AbortController().signal);
+    assert.equal(result.code, 7);
+    assert.match(result.stderr, /deu-erro/);
 });

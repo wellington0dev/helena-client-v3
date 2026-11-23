@@ -1,3 +1,4 @@
+import { DEFAULT_AUTOMATION_POLICY, type AutomationPolicySettings } from "./automation/automation-policy.ts";
 import { DEFAULT_WHATSAPP_FILE_ACCESS, loadFileConfig, type WhatsappFileAccessSettings } from "./local-api/config-store.ts";
 import backendConfig from "./backend-url.json" with { type: "json" };
 
@@ -34,6 +35,8 @@ export const config = {
     allowedDirs: [] as string[],
     deniedPaths: [] as string[],
     whatsappFileAccess: structuredClone(DEFAULT_WHATSAPP_FILE_ACCESS) as WhatsappFileAccessSettings,
+    /** C04: política efetiva de automação. Nunca é inferida de SKILL.md nem de payload remoto. */
+    automationPolicy: structuredClone(DEFAULT_AUTOMATION_POLICY) as AutomationPolicySettings,
 };
 
 /** Aplica o `config.json`. Chamado no import e depois de cada `PATCH /v1/config`. */
@@ -46,6 +49,7 @@ export function applyFileConfig(): void {
     config.allowedDirs = file.allowedDirs ?? [];
     config.deniedPaths = file.deniedPaths ?? [];
     config.whatsappFileAccess = file.whatsappFileAccess ?? structuredClone(DEFAULT_WHATSAPP_FILE_ACCESS);
+    config.automationPolicy = file.automationPolicy ?? structuredClone(DEFAULT_AUTOMATION_POLICY);
 }
 applyFileConfig();
 

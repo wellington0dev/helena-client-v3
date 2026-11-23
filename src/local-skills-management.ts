@@ -9,6 +9,13 @@ import {
 } from "./local-skills-protocol.ts";
 import { InvalidSkillFile, LocalSkillsCatalog, MAX_LOCAL_SKILL_FILE_BYTES, parseLocalSkillMarkdown } from "./local-skills.ts";
 import { GitHubSkillImporter, GitHubSkillImportError, parseGitHubSkillSource, type GitHubSkillCatalog } from "./github-skills.ts";
+import {
+    parseSkillProvenance,
+    publicSkillProvenance,
+    skillContentRevision,
+    verifySkillProvenance,
+    type SkillProvenanceRecord,
+} from "./skills-provenance.ts";
 
 const SKILL_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const REVISION = /^sha256:[a-f0-9]{64}$/;
@@ -22,6 +29,8 @@ export interface SkillDraft {
 interface SkillState {
     enabled: boolean;
     source: string;
+    /** D6: sidecar aditivo; estados legados sem este campo continuam válidos. */
+    provenance?: SkillProvenanceRecord;
 }
 
 export interface SkillPreview extends SkillDraft {
@@ -131,15 +140,20 @@ export class LocalSkillsManager extends LocalSkillsCatalog {
     async installGit(source: string, skillPath: string, expectedSourceRevision: string, allowUnsupportedFiles = false): Promise<{ status: "ok"; skillId: string; revision: string }> {
         if (!REVISION.test(expectedSourceRevision)) throw new LocalSkillsProviderError("not_found");
         try {
-            const raw = await this.github.installSource(source, skillPath, expectedSourceRevision, allowUnsupportedFiles);
-            const normalizedSource = `https://github.com/${new URL(source).pathname.split("/").filter(Boolean).slice(0, 2).join("/")}`;
-            return await this.installMarkdown(raw, normalizedSource);
+            const installed = await this.github.installSourceDetailed(source, skillPath, expectedSourceRevision, allowUnsupportedFiles);
+            return await this.installMarkdown(installed.markdown, installed.source, {
+                provenance: "github-unverified",
+                source: installed.source,
+                sourceRevision: installed.sourceRevision,
+                skillPath: installed.skillPath,
+                revision: skillContentRevision(installed.markdown),
+            });
         } catch (error) {
             throw this.providerError(error);
         }
     }
 
-    async create(draft: SkillDraft, source = "local"): Promise<{ status: "ok"; skillId: string; revision: string }> {
+    async create(draft: SkillDraft, source = "local", provenance?: SkillProvenanceRecord): Promise<{ status: "ok"; skillId: string; revision: string }> {
         const content = markdownFor(draft);
         const root = await this.ensureRoot();
         return this.withLock(draft.skillId, async () => {
@@ -152,7 +166,11 @@ export class LocalSkillsManager extends LocalSkillsCatalog {
             }
             try {
                 await this.atomicWrite(path.join(dir, "SKILL.md"), content);
-                await this.writeState(dir, { enabled: true, source: this.safeSource(source) });
+                await this.writeState(dir, {
+                    enabled: true,
+                    source: this.safeSource(source),
+                    provenance: provenance ?? { provenance: "local" },
+                });
             } catch (error) {
                 await fs.promises.rm(dir, { recursive: true, force: true });
                 throw error;
@@ -161,17 +179,24 @@ export class LocalSkillsManager extends LocalSkillsCatalog {
         });
     }
 
-    async installMarkdown(content: string, source: string): Promise<{ status: "ok"; skillId: string; revision: string }> {
+    async installMarkdown(content: string, source: string, provenance?: SkillProvenanceRecord): Promise<{ status: "ok"; skillId: string; revision: string }> {
         const draft = parseMarkdown(content);
-        return this.create(draft, source);
+        return this.create(draft, source, provenance);
     }
 
-    async inspect(skillId: string, revision: string): Promise<{ status: "ok"; skillId: string; revision: string; description: string; instructions: string; source: string; enabled: boolean }> {
+    async inspect(skillId: string, revision: string): Promise<{ status: "ok"; skillId: string; revision: string; description: string; instructions: string; source: string; enabled: boolean; provenance?: SkillProvenanceRecord; signatureStatus: string }> {
         const metadata = await this.current(skillId, revision);
         const loaded = await super.load(skillId, revision);
         const dir = await this.skillDirectory(skillId);
         const state = await this.readState(dir);
-        return { status: "ok", skillId, revision, description: metadata.description, instructions: loaded.content, source: state.source, enabled: state.enabled };
+        const verification = verifySkillProvenance(state.provenance, { skillId, revision });
+        return {
+            status: "ok", skillId, revision,
+            description: metadata.description, instructions: loaded.content,
+            source: state.source, enabled: state.enabled,
+            ...(state.provenance && { provenance: publicSkillProvenance(state.provenance) }),
+            signatureStatus: verification.status,
+        };
     }
 
     async edit(draft: SkillDraft & { revision: string }): Promise<{ status: "ok"; skillId: string; revision: string }> {
@@ -275,7 +300,12 @@ export class LocalSkillsManager extends LocalSkillsCatalog {
             const stat = await fs.promises.lstat(file);
             if (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1) throw new Error();
             const parsed = JSON.parse(await fs.promises.readFile(file, "utf8")) as Record<string, unknown>;
-            return { enabled: parsed.enabled !== false, source: typeof parsed.source === "string" ? parsed.source : "local" };
+            const provenance = parseSkillProvenance(parsed.provenance);
+            return {
+                enabled: parsed.enabled !== false,
+                source: typeof parsed.source === "string" ? parsed.source : "local",
+                ...(provenance && { provenance }),
+            };
         } catch (error) {
             if ((error as NodeJS.ErrnoException).code === "ENOENT") return { enabled: true, source: "local" };
             throw new LocalSkillsProviderError("unavailable");

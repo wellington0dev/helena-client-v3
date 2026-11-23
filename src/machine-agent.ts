@@ -3,14 +3,19 @@ import os from "node:os";
 import { WebSocket } from "ws";
 import { config } from "./config.ts";
 import { emitLocalActivity, localActivityEvent, type LocalActivityEvent } from "./machine-activity.ts";
-import { loadDeviceIdentity } from "./device-identity.ts";
+import { clearDeviceCredential, loadDeviceIdentity } from "./device-identity.ts";
 import { browseDirectories, createFile, deleteFile, downloadFile, globFiles, grepFiles, inspectFiles, listFiles, machineFileRoots, previewDiff, readFile, searchFiles, writeFile, type FileEdit, type NarrowPolicy } from "./local-files.ts";
-import { runCommand, runCommandInternal, type StreamCallbacks } from "./local-shell.ts";
+import { runCommandInternal, type StreamCallbacks } from "./local-shell.ts";
 import { discoverMcpServers } from "./mcp-discovery.ts";
 import { mcpCallTool, mcpListTools } from "./mcp-connection-client.ts";
 import { updateMachineAgent } from "./local-api/status-bus.ts";
 import { patchFileConfig, DEFAULT_WHATSAPP_FILE_ACCESS, type WhatsappFileAccessSettings } from "./local-api/config-store.ts";
-import { reportTelemetry } from "./telemetry.ts";
+import { captureError, redact, reportTelemetry } from "./telemetry.ts";
+import { DurableOutbox, type OutboxHealth } from "./execution/execution-outbox.ts";
+import { ExecutionRegistry, type ExecutionTransition } from "./execution/execution-registry.ts";
+import { publicExecutionError, publicErrorMessage, safeExecutionDetail } from "./execution/error-redaction.ts";
+import { ProgressDelivery } from "./execution/progress-delivery.ts";
+import { isWsTicket } from "./ws-ticket.ts";
 import {
     LOCAL_SKILLS_CAPABILITY,
     LOCAL_SKILLS_PROTOCOL_VERSION,
@@ -21,12 +26,14 @@ import {
     DOCUMENT_WORKSPACE_CAPABILITIES,
     dispatchDocumentCapability,
 } from "./local-documents/local-document-capabilities.ts";
+import { AUTOMATION_CAPABILITY } from "./automation/automation-contracts.ts";
+import type { AutomationRuntime } from "./automation/automation-runtime.ts";
 
 /**
- * Protocolo de `/ws/agent` no backend-v2 — mesmo shape de
- * backend-v2/src/machines/agent-protocol.ts. Cópia própria de propósito
- * (contrato comum é docs/client-protocol.md, não um módulo TS
- * compartilhado — client/ e backend-v2 são repositórios separados agora).
+ * Protocolo de `/ws/agent` no backend — mesmo wire format de
+ * bk/src/machines/agent-protocol.ts. Contrato comum é docs/client-protocol.ts; client e backend
+ * são repositórios separados. C02 acrescenta APENAS frames/campos aditivos (`cancel`, `exec-ack`,
+ * `stream`/`offset`/`final`) — `protocolVersion` continua 1.
  */
 const PROTOCOL_VERSION = 1;
 
@@ -37,7 +44,11 @@ interface AgentRegisterMessage {
     capabilities: string[];
     platform?: NodeJS.Platform;
     skills?: { version: 1; operations: Array<"list" | "load" | "inspect" | "create" | "edit" | "preview_file" | "install_file" | "preview_git" | "install_git" | "enable" | "disable" | "delete"> };
+    /** C04: metadado opcional de descoberta — nunca contém skills pessoais nem grant. */
+    automation?: { version: 1; operations: Array<"describe" | "run" | "approve" | "reject" | "history" | "list"> };
 }
+
+const AUTOMATION_REGISTER_OPERATIONS = ["describe", "run", "approve", "reject", "history", "list"] as const;
 
 interface AgentExecResultMessage {
     type: "exec-result";
@@ -45,6 +56,8 @@ interface AgentExecResultMessage {
     ok: boolean;
     result?: unknown;
     error?: string;
+    /** Aditivo: código estável, sem caminho/credencial/payload. */
+    errorCode?: string;
 }
 
 interface AgentExecProgressMessage {
@@ -52,8 +65,12 @@ interface AgentExecProgressMessage {
     requestId: string;
     stdoutChunk?: string;
     stderrChunk?: string;
-    /** Correlação aditiva com a atividade aberta no backend — nunca carrega command/payload/saída. */
     activityId?: string;
+    /** Aditivos: desambigua o stream e permite reconstruir sem duplicar chunks. */
+    stream?: "stdout" | "stderr";
+    offset?: number;
+    final?: boolean;
+    coalescedCount?: number;
 }
 
 interface AgentExecBackgroundResultMessage {
@@ -62,6 +79,24 @@ interface AgentExecBackgroundResultMessage {
     ok: boolean;
     result?: unknown;
     error?: string;
+    errorCode?: string;
+}
+
+interface AgentExecAckMessage {
+    type: "exec-ack";
+    messageType: string;
+    correlationId: string;
+    status?: string;
+    at: string;
+}
+
+/** Frame aditivo definido no backend primeiro: pede o cancelamento REAL da operação local. */
+interface AgentCancelMessage {
+    type: "cancel";
+    correlationId: string;
+    activityId?: string;
+    reason?: string;
+    at: string;
 }
 
 type AgentClientMessage = AgentRegisterMessage | AgentExecResultMessage | AgentExecProgressMessage | LocalActivityEvent | AgentExecBackgroundResultMessage;
@@ -71,56 +106,35 @@ interface AgentExecRequest {
     requestId: string;
     capability: string;
     payload: unknown;
-    /** Se true, o cliente DEVE emitir `exec-progress` eventos durante a execução (streaming). */
     stream?: boolean;
-    /** Id estável da atividade já aberta no backend; o cliente apenas devolve este valor nos eventos. */
     activityId?: string;
 }
 
-/**
- * Fire-and-forget — tratado SEM `await` no loop de mensagem principal
- * (ver o listener "message" abaixo), senão travaria o socket pra
- * qualquer outra coisa (inclusive um `exec` síncrono normal) enquanto o
- * comando em segundo plano roda, potencialmente minutos.
- */
 interface AgentExecBackgroundRequest {
     type: "exec-background";
     jobId: string;
     capability: string;
     payload: unknown;
-    /** Id estável da atividade aberta no backend (ausente em backend antigo). */
     activityId?: string;
 }
 
-/** Keepalive do gateway (machines.gateway.ts) — respondido com `{type: "pong"}`. */
 interface AgentPingMessage {
     type: "ping";
 }
 
-type AgentServerEvent = AgentExecRequest | AgentExecBackgroundRequest | AgentPingMessage;
+type AgentServerEvent = AgentExecRequest | AgentExecBackgroundRequest | AgentPingMessage | AgentCancelMessage | AgentExecAckMessage;
 
 const RECONNECT_DELAY_MS = 5_000;
 const TIMEOUT_MS = 30_000;
 
 /**
- * `shell`/`exec-background` são do backend-v2 desde o início; `list_files`/
- * `read_file`/`search_files`/`write_file`/`grep_files`/`glob_files` são a Fase 0 do plano de agentes
- * de dev (backend-v2 `docs/agent-team-architecture.md` §1.2) — leitura/
- * escrita estruturada, nunca via heredoc de shell. `device`/`network`/`gh`/
- * `browser`/`file-transfer` eram do backend single-owner, não portadas
- * (ver docs/architecture-v2.md §6) — `git`/`gh` não precisam de capability
- * própria, já rodam via `shell` (ver o mesmo §1.2). `delete_file` é só pra
- * `undo_last_write` desfazer um write que CRIOU um arquivo (sem pré-imagem
- * pra restaurar) — nunca uma tool exposta direto ao modelo (ver
- * local-files.ts). Fixa, sem env var pra configurar — YAGNI enquanto o
- * conjunto não mudar por tenant.
+ * `shell`/`exec-background` são do backend-v2 desde o início; `list_files`/`read_file`/... são a Fase 0
+ * do plano de agentes de dev — leitura/escrita estruturada, nunca via heredoc de shell. `delete_file`
+ * é só pra `undo_last_write` desfazer um write que CRIOU um arquivo — nunca uma tool exposta ao modelo.
  */
 const CAPABILITIES = ["shell", "list_files", "read_file", "search_files", "write_file", "delete_file", "grep_files", "glob_files", "preview_diff", "inspect_files", "download_file", "send_whatsapp_file", "manage_whatsapp_files", "manage_whatsapp_file_access", "mcp_list_tools", "mcp_call_tool", "mcp_discover", "path_policy_v1", ...DOCUMENT_WORKSPACE_CAPABILITIES];
 
-/** As capabilities de arquivo são síncronas e locais (sem I/O de rede); `mcp_list_tools`/`mcp_call_tool` são assíncronas (rede até o servidor MCP local) — `handleExec` faz `await` no resultado dos dois casos (await num valor que não é Promise é inofensivo). */
 function dispatchCapability(capability: string, payload: unknown): unknown | Promise<unknown> {
-    // Document Workspace: capabilities declaradas acima, mesmo envelope
-    // documental nos dois executores; falhas voltam como { ok:false, error, code }.
     if ((DOCUMENT_WORKSPACE_CAPABILITIES as readonly string[]).includes(capability)) {
         return dispatchDocumentCapability(capability, payload);
     }
@@ -181,12 +195,9 @@ function dispatchCapability(capability: string, payload: unknown): unknown | Pro
                 ? { allowedDirs: [], deniedPaths: config.deniedPaths, allowAllDirs: true }
                 : { allowedDirs: fileAccess.allowedDirs, deniedPaths: config.deniedPaths };
             switch (input.operation) {
-                case "list":
-                    return listFiles(input.path, input.pattern, policy);
-                case "search":
-                    return searchFiles(input.path, input.namePattern, input.contentPattern, policy);
-                case "read":
-                    return readFile(input.path, policy);
+                case "list": return listFiles(input.path, input.pattern, policy);
+                case "search": return searchFiles(input.path, input.namePattern, input.contentPattern, policy);
+                case "read": return readFile(input.path, policy);
                 case "create":
                     if (typeof input.content !== "string") return { ok: false, error: "O conteúdo do arquivo não foi informado." };
                     return createFile(input.path, input.content, policy);
@@ -249,98 +260,123 @@ function dispatchCapability(capability: string, payload: unknown): unknown | Pro
     }
 }
 
-async function handleExec(message: AgentExecRequest, socket: WebSocket, localSkills?: LocalSkillsManagementProvider): Promise<AgentClientMessage> {
-    // Atividade real da operação local: o cliente só reporta o ciclo de vida. O backend correlaciona
-    // com o turno pelo `requestId` e escolhe o texto humanizado — aqui NÃO há command/payload/saída.
-    const activityId = message.activityId ?? `${message.requestId}:local`;
-    emitLocalActivity(socket, localActivityEvent({ requestId: message.requestId }, activityId, "running"));
-    try {
-        let result: unknown;
-        if (message.capability === LOCAL_SKILLS_CAPABILITY) {
-            result = await handleLocalSkillsExec(message.requestId, message.payload, localSkills);
-        } else if (message.capability === "shell") {
-            const { command, cwd } = message.payload as { command: string; cwd?: string };
-            const shouldStream = message.stream === true;
-
-            if (shouldStream) {
-                // Streaming mode: emit progress events during execution. `activityId` viaja junto
-                // apenas como chave de correlação — o conteúdo dos chunks NÃO entra na atividade.
-                const callbacks: StreamCallbacks = {
-                    onStdoutChunk: (chunk) => {
-                        if (socket.readyState === socket.OPEN) {
-                            socket.send(JSON.stringify({
-                                type: "exec-progress",
-                                requestId: message.requestId,
-                                activityId,
-                                stdoutChunk: chunk,
-                            } satisfies AgentExecProgressMessage));
-                        }
-                    },
-                    onStderrChunk: (chunk) => {
-                        if (socket.readyState === socket.OPEN) {
-                            socket.send(JSON.stringify({
-                                type: "exec-progress",
-                                requestId: message.requestId,
-                                activityId,
-                                stderrChunk: chunk,
-                            } satisfies AgentExecProgressMessage));
-                        }
-                    },
-                };
-                result = await runCommandInternal(command, cwd, TIMEOUT_MS, callbacks);
-            } else {
-                result = await runCommand(command, cwd);
-            }
-        } else {
-            result = await dispatchCapability(message.capability, message.payload);
-        }
-        emitLocalActivity(socket, localActivityEvent({ requestId: message.requestId }, activityId, "completed"));
-        return { type: "exec-result", requestId: message.requestId, ok: true, result };
-    } catch (err) {
-        // Mensagem de erro NUNCA é enviada como atividade — pode conter caminho/credencial.
-        emitLocalActivity(socket, localActivityEvent({ requestId: message.requestId }, activityId, "failed"));
-        return { type: "exec-result", requestId: message.requestId, ok: false, error: err instanceof Error ? err.message : String(err) };
-    }
-}
-
-/** Mesma lógica de `handleExec`, mas com o teto de tempo bem maior de `config.backgroundShellTimeoutMinutes` — quem chama NUNCA dá `await` nisto no loop de mensagem principal (ver listener "message" abaixo). */
-async function handleExecBackground(message: AgentExecBackgroundRequest, socket: WebSocket): Promise<AgentClientMessage> {
-    const activityId = message.activityId ?? `${message.jobId}:background`;
-    const emit = (status: Parameters<typeof localActivityEvent>[2]) =>
-        emitLocalActivity(socket, localActivityEvent({ jobId: message.jobId }, activityId, status));
-    emit("running");
-    try {
-        if (message.capability !== "shell") {
-            emit("failed");
-            return { type: "exec-background-result", jobId: message.jobId, ok: false, error: `capability desconhecida: "${message.capability}"` };
-        }
-        const { command, cwd } = message.payload as { command: string; cwd?: string };
-        const result = await runCommand(command, cwd, config.backgroundShellTimeoutMinutes * 60_000);
-        emit("completed");
-        return { type: "exec-background-result", jobId: message.jobId, ok: true, result };
-    } catch (err) {
-        emit("failed");
-        return { type: "exec-background-result", jobId: message.jobId, ok: false, error: err instanceof Error ? err.message : String(err) };
-    }
-}
+/** Para a instância anterior — `startMachineAgent` de novo REINICIA em vez de abrir 2ª conexão. */
+let stopCurrent: (() => void) | undefined;
 
 /**
- * client/ absorve aqui o papel do antigo `helena agent` (cli/) — a MESMA
- * máquina que bridgeia WhatsApp/Telegram/painel também vira executora de
- * comando, sem precisar de um segundo processo à parte. Nome da máquina é
- * sempre `os.hostname()` (determinístico, sem configuração — é o mesmo
- * valor que o `helena` CLI calcula pra mandar como `machineName` no
- * contexto de chat, ver chat.controller.ts#cwd/machineName).
+ * C05: visão SOMENTE LEITURA do registro real de execuções, para o centro de
+ * controle local. Não cria segundo registro: reusa o `ExecutionRegistry` do
+ * `/ws/agent`. O histórico em memória é o mesmo conjunto de transições já
+ * publicadas na Activity Timeline — nunca é inventado para a UI.
  */
-/** Para a instância anterior — chamar `startMachineAgent` de novo (token trocado no login, ver device-auth.ts) REINICIA em vez de abrir uma 2ª conexão; sem isso a antiga seguiria reconectando pra sempre com o token velho (na conta errada). */
-let stopCurrent: (() => void) | undefined;
+const EXECUTION_HISTORY_LIMIT = 100;
+let activeRegistry: ExecutionRegistry | undefined;
+let activeOutbox: DurableOutbox | undefined;
+let executionHistory: ExecutionTransition[] = [];
+/** Duas camadas distintas: resultado enviado ao backend vs. ACK real do backend. */
+let sentCorrelations = new Set<string>();
+let ackedCorrelations = new Set<string>();
+
+/** C06: conjuntos com o mesmo teto do histórico — evita crescimento ilimitado em daemon de longa duração. */
+function trackCorrelation(set: Set<string>, correlationId: string): void {
+    set.add(correlationId);
+    if (set.size > EXECUTION_HISTORY_LIMIT) {
+        const oldest = set.values().next().value;
+        if (oldest !== undefined) set.delete(oldest);
+    }
+}
+
+/** C06: retrato numérico para o diagnóstico desktop; nunca expõe payload/correlationId/caminho. */
+export function getReliabilitySnapshot(): {
+    outbox: OutboxHealth;
+    trackedCorrelations: number;
+    ackedCorrelations: number;
+} {
+    return {
+        outbox: activeOutbox?.health() ?? { size: 0, bytes: 0, dropped: 0, expired: 0 },
+        trackedCorrelations: sentCorrelations.size,
+        ackedCorrelations: ackedCorrelations.size,
+    };
+}
+
+export interface LocalExecutionSnapshot {
+    active: Array<{
+        correlationId: string;
+        kind: "foreground" | "background";
+        activityId: string;
+        startedAt: string;
+    }>;
+    recent: Array<ExecutionTransition & {
+        delivery: "pending" | "sent" | "acknowledged";
+    }>;
+}
+
+/** `active` são operações em voo de verdade; `recent` são transições terminais reais. */
+export function getExecutionSnapshot(): LocalExecutionSnapshot {
+    const active = activeRegistry
+        ? activeRegistry.listActive().map((entry) => ({
+            correlationId: entry.correlationId,
+            kind: entry.kind,
+            activityId: entry.activityId,
+            startedAt: entry.startedAt,
+        }))
+        : [];
+    return {
+        active,
+        recent: executionHistory.map((item) => ({
+            ...item,
+            delivery: ackedCorrelations.has(item.correlationId)
+                ? "acknowledged"
+                : sentCorrelations.has(item.correlationId)
+                    ? "sent"
+                    : "pending",
+        })),
+    };
+}
+
+/** Pede o abort real ao runtime C02; `false` = ID desconhecido ou já encerrado. */
+export function requestExecutionCancel(correlationId: string): boolean {
+    if (!/^[A-Za-z0-9_.:-]{1,200}$/.test(correlationId)) return false;
+    return activeRegistry?.cancel(correlationId) ?? false;
+}
 
 export function stopMachineAgent(): void {
     stopCurrent?.();
     stopCurrent = undefined;
+    activeRegistry = undefined;
+    activeOutbox = undefined;
+    sentCorrelations = new Set<string>();
+    ackedCorrelations = new Set<string>();
+    // C06: logout/revogação não pode deixar o diagnóstico dizendo "connected/confirmed".
+    updateMachineAgent({ status: "disconnected", error: undefined, lastMessageAt: undefined });
 }
 
-export function startMachineAgent(backendUrl: string, getAccessToken: () => Promise<string | undefined>, localSkills?: LocalSkillsManagementProvider, onDeviceRevoked?: () => void): void {
+export interface MachineAgentOptions {
+    backendUrl: string;
+    getAccessToken: () => Promise<string | undefined>;
+    localSkills?: LocalSkillsManagementProvider;
+    onDeviceRevoked?: () => void;
+    /** Ticket de 60 s (`POST /auth/ws-ticket`) — nunca JWT de sessão em querystring. */
+    getWsTicket?: () => Promise<string | undefined>;
+    onExecutionTransition?: (transition: ExecutionTransition) => void;
+    /** Runtime C04 aditivo: mesma instância usada pelas rotas locais autenticadas. */
+    automation?: AutomationRuntime;
+}
+
+export function startMachineAgent(options: MachineAgentOptions): void;
+/** Assinatura legada mantida para compatibilidade com chamadores existentes. */
+export function startMachineAgent(backendUrl: string, getAccessToken: () => Promise<string | undefined>, localSkills?: LocalSkillsManagementProvider, onDeviceRevoked?: () => void, getWsTicket?: () => Promise<string | undefined>): void;
+export function startMachineAgent(
+    optionsOrUrl: MachineAgentOptions | string,
+    legacyGetToken?: () => Promise<string | undefined>,
+    legacySkills?: LocalSkillsManagementProvider,
+    legacyRevoked?: () => void,
+    legacyTicket?: () => Promise<string | undefined>,
+): void {
+    const options: MachineAgentOptions = typeof optionsOrUrl === "string"
+        ? { backendUrl: optionsOrUrl, getAccessToken: legacyGetToken!, localSkills: legacySkills, onDeviceRevoked: legacyRevoked, getWsTicket: legacyTicket }
+        : optionsOrUrl;
+    const { backendUrl, getAccessToken, localSkills, onDeviceRevoked, getWsTicket, automation } = options;
     stopMachineAgent();
     if (!backendUrl) {
         updateMachineAgent({ status: "error", error: "URL do backend central não configurada." });
@@ -349,23 +385,71 @@ export function startMachineAgent(backendUrl: string, getAccessToken: () => Prom
 
     const machineName = os.hostname();
     const backendWsUrl = backendUrl.replace(/^http/, "ws");
+    const outbox = new DurableOutbox();
+    activeOutbox = outbox;
+    let currentSocket: WebSocket | undefined;
+    /** C04: automação local só é anunciada em conexão pareada (nunca no fallback JWT). */
+    let automationPaired = false;
+    const registry = new ExecutionRegistry((transition) => {
+        executionHistory.push(transition);
+        if (executionHistory.length > EXECUTION_HISTORY_LIMIT) executionHistory.shift();
+        const event: LocalActivityEvent = localActivityEvent(
+            transition.kind === "background" ? { jobId: transition.correlationId } : { requestId: transition.correlationId },
+            transition.activityId,
+            transition.status,
+            new Date(transition.at),
+        );
+        options.onExecutionTransition?.(transition);
+        if (currentSocket) emitTracked(currentSocket, event, transition.correlationId);
+    });
+    activeRegistry = registry;
+    sentCorrelations = new Set<string>();
+    ackedCorrelations = new Set<string>();
     let stopped = false;
     let socket: WebSocket | undefined;
     let reconnectTimer: NodeJS.Timeout | undefined;
+
+    function emitTracked(target: WebSocket, message: AgentClientMessage, correlationId: string): void {
+        const payload = message as unknown as Record<string, unknown>;
+        const queued = outbox.enqueue({ type: message.type, correlationId, payload });
+        // C06: seq:-1 = payload acima do teto, NÃO entrou no outbox. Antes era perda silenciosa
+        // da conclusão de uma operação já autorizada/executada; agora é relatada e contabilizada.
+        if (queued.seq < 0) {
+            captureError("execution-outbox", "resultado de execução descartado: payload excede o limite");
+            return;
+        }
+        if (target.readyState !== target.OPEN) return;
+        try {
+            target.send(JSON.stringify(message));
+            trackCorrelation(sentCorrelations, correlationId);
+        } catch {
+            // O outbox garante o replay no reconnect — nunca descartar por socket fechado.
+        }
+    }
+
+    function emitResult(target: WebSocket, message: AgentExecResultMessage | AgentExecBackgroundResultMessage, correlationId: string): void {
+        emitTracked(target, message, correlationId);
+    }
+
     stopCurrent = () => {
         stopped = true;
         clearTimeout(reconnectTimer);
+        registry.cancelAll();
         socket?.close();
+        currentSocket = undefined;
     };
 
     async function connect(): Promise<void> {
         if (stopped) return;
         const identity = loadDeviceIdentity();
+        const hasDurableCredential = Boolean(identity?.credential);
         const accessToken = await getAccessToken().catch(() => undefined);
         let paired: typeof identity;
-        if (identity?.credential && identity.backendUrl === new URL(backendUrl).origin && accessToken) {
-            // Validate the credential against the currently logged-in owner before every reconnect.
-            // This prevents an account switch from reusing a previous owner's device credential.
+        let credentialBlocked = false;
+
+        if (hasDurableCredential && identity && identity.backendUrl === new URL(backendUrl).origin && accessToken) {
+            // Toda reconexão reconfirma a credencial com o dono logado — troca de conta nunca reusa
+            // credencial da conta anterior.
             try {
                 const check = await fetch(`${backendUrl.replace(/\/$/, "")}/machines/devices/${encodeURIComponent(identity.deviceId)}/pairing-status`, {
                     headers: { Authorization: `Bearer ${accessToken}` },
@@ -373,29 +457,64 @@ export function startMachineAgent(backendUrl: string, getAccessToken: () => Prom
                 });
                 if (check.ok) {
                     const status = (await check.json() as { status?: string }).status;
-                    if (status === "active") paired = identity;
-                    else if (status === "revoked") onDeviceRevoked?.();
+                    if (status === "active") {
+                        paired = identity;
+                    } else if (status === "revoked" || status === "expired" || status === "rejected") {
+                        // P0-1: revogação É terminal. Apagar a credencial local, avisar o fluxo de
+                        // pareamento e NUNCA cair no fallback JWT do dono.
+                        clearDeviceCredential();
+                        credentialBlocked = true;
+                        onDeviceRevoked?.();
+                        updateMachineAgent({ status: "error", machineName, error: `Dispositivo ${status}; aguardando novo pareamento autorizado.` });
+                        return;
+                    } else {
+                        credentialBlocked = true;
+                    }
+                } else {
+                    // 401/404/5xx: identidade não pertence a esta conta ou não pôde ser confirmada.
+                    credentialBlocked = true;
                 }
             } catch {
-                // Without an owner-scoped active readback, never send the durable device credential.
+                // Sem readback owner-scoped, NUNCA enviar a credencial durável — nem o JWT do dono.
+                credentialBlocked = true;
             }
         }
         if (stopped) return;
+        if (credentialBlocked) {
+            updateMachineAgent({ status: "connecting", machineName, error: "Aguardando confirmação do pareamento deste dispositivo." });
+            reconnectTimer = setTimeout(() => { void connect(); }, RECONNECT_DELAY_MS);
+            return;
+        }
         if (!accessToken && !paired) {
             updateMachineAgent({ status: "connecting", machineName, error: "Aguardando autenticação." });
             reconnectTimer = setTimeout(() => { void connect(); }, RECONNECT_DELAY_MS);
             return;
         }
+        automationPaired = Boolean(paired?.deviceId && paired.credential && paired.backendUrl === new URL(backendUrl).origin);
         updateMachineAgent({ status: "connecting", machineName, error: undefined });
-        // Pairing credential is sent only to the exact backend origin it was created for.
-        // An invalid/revoked device credential must never fall back to the owner's JWT.
-        const ws = paired
-            ? new WebSocket(`${backendWsUrl}/ws/agent`, { headers: { Authorization: `Bearer ${paired.credential}` } })
-            : new WebSocket(`${backendWsUrl}/ws/agent?token=${encodeURIComponent(accessToken!)}`);
+
+        let wsUrl = `${backendWsUrl}/ws/agent`;
+        if (!paired) {
+            // P0-3: o fallback sem dispositivo pareado usa ticket de 60 s, não o JWT da sessão.
+            const ticket = await getWsTicket?.().catch(() => undefined);
+            if (!ticket || !isWsTicket(ticket)) {
+                updateMachineAgent({ status: "error", machineName, error: "Ticket WebSocket inválido; conexão não iniciada." });
+                reconnectTimer = setTimeout(() => { void connect(); }, RECONNECT_DELAY_MS);
+                return;
+            }
+            wsUrl += `?token=${encodeURIComponent(ticket)}`;
+        }
+
+        const ws = new WebSocket(wsUrl, paired ? { headers: { Authorization: `Bearer ${paired.credential}` } } : undefined);
         socket = ws;
+        currentSocket = ws;
 
         ws.addEventListener("open", () => {
-            const capabilities = localSkills ? [...CAPABILITIES, LOCAL_SKILLS_CAPABILITY] : CAPABILITIES;
+            const capabilities = [
+                ...(localSkills ? [LOCAL_SKILLS_CAPABILITY] : []),
+                ...(automation && automationPaired ? [AUTOMATION_CAPABILITY] : []),
+                ...CAPABILITIES,
+            ];
             console.log(`[machine-agent] conectado a ${backendWsUrl} como "${machineName}" (capacidades: ${capabilities.join(", ")}).`);
             updateMachineAgent({ status: "connected", machineName, error: undefined });
             const registerMsg = {
@@ -405,8 +524,19 @@ export function startMachineAgent(backendUrl: string, getAccessToken: () => Prom
                 capabilities,
                 platform: process.platform,
                 ...(localSkills && { skills: { version: LOCAL_SKILLS_PROTOCOL_VERSION, operations: ["list", "load", "inspect", "create", "edit", "preview_file", "install_file", "preview_git", "install_git", "enable", "disable", "delete"] } }),
+                ...(automation && automationPaired && { automation: { version: 1, operations: [...AUTOMATION_REGISTER_OPERATIONS] } }),
             } satisfies AgentRegisterMessage;
             ws.send(JSON.stringify(registerMsg));
+            // Replay de resultados pendentes DEPOIS do register: o gateway correlaciona pelo mesmo socket.
+            void outbox.replay((message) => {
+                if (ws.readyState !== ws.OPEN) return false;
+                try {
+                    ws.send(JSON.stringify({ ...message.payload, type: message.type }));
+                    return true;
+                } catch {
+                    return false;
+                }
+            });
         });
 
         ws.addEventListener("message", (event) => {
@@ -414,39 +544,155 @@ export function startMachineAgent(backendUrl: string, getAccessToken: () => Prom
             try {
                 message = JSON.parse(String(event.data));
             } catch (err) {
-                // nunca o conteúdo cru (pode ser um comando shell) — só que o protocolo quebrou.
                 void reportTelemetry("warn", `machine-agent: mensagem WS não é JSON válido (${err instanceof Error ? err.name : "erro"})`, { source: "machine-agent" });
                 return;
             }
-            // Keepalive: servidor manda ping, respondemos pong
+            // C05: este é o ÚNICO sinal de "última comunicação confirmada": um frame
+            // real do backend. Abertura de socket ou processo local vivo NÃO bastam.
+            updateMachineAgent({ lastMessageAt: new Date().toISOString() });
             if (message.type === "ping") {
                 ws.send(JSON.stringify({ type: "pong" }));
                 return;
             }
+            // ACK aditivo: confirmação de RECEBIMENTO pelo backend, distinta da conclusão local.
+            if (message.type === "exec-ack") {
+                const suffix = message.status ? `:${message.status}` : "";
+                outbox.ack(`${message.messageType}:${message.correlationId}${suffix}`);
+                trackCorrelation(ackedCorrelations, message.correlationId);
+                return;
+            }
+            // Cancelamento aditivo: aborta o processo/operação de verdade, não só a resposta.
+            if (message.type === "cancel") {
+                registry.cancel(message.correlationId);
+                return;
+            }
             if (message.type === "exec") {
-                handleExec(message, ws, localSkills).then((response) => { if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(response)); });
+                void handleExec(message, ws);
                 return;
             }
             if (message.type === "exec-background") {
-                // SEM await de propósito — um comando em segundo plano pode
-                // levar minutos; esperar aqui travaria este loop pra
-                // qualquer outra mensagem (inclusive um "exec" síncrono
-                // normal) enquanto ele roda.
-                handleExecBackground(message, ws).then((response) => { if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(response)); });
+                // SEM await: um comando em segundo plano pode levar minutos e não pode travar o loop.
+                void handleExecBackground(message, ws);
             }
         });
 
         ws.addEventListener("close", () => {
-            if (stopped) return; // parado de propósito (reinício com token novo) — a instância nova já cuida do status
+            if (currentSocket === ws) currentSocket = undefined;
+            // Desconexão invalida as operações em voo no gateway; matar os processos locais evita
+            // órfãos e efeitos colaterais de uma execução que ninguém mais pode confirmar.
+            const cancelled = registry.cancelAll();
+            if (cancelled.length > 0) {
+                void reportTelemetry("info", `machine-agent: ${cancelled.length} execução(ões) abortada(s) na desconexão.`, { source: "machine-agent" });
+            }
+            if (stopped) return;
             updateMachineAgent({ status: "connecting", machineName });
             reconnectTimer = setTimeout(() => { void connect(); }, RECONNECT_DELAY_MS);
         });
 
         ws.addEventListener("error", (event) => {
             const message = event.message ?? String(event);
-            console.error("[machine-agent] erro de conexão:", message);
+            console.error("[machine-agent] erro de conexão:", redact(message));
             void reportTelemetry("warn", `machine-agent: erro de conexão WS — ${message}`, { source: "machine-agent" });
         });
+    }
+
+    async function handleExec(message: AgentExecRequest, socket: WebSocket): Promise<void> {
+        const { requestId } = message;
+        const activityId = message.activityId ?? `${requestId}:local`;
+        const controller = new AbortController();
+        registry.start({ requestId, kind: "foreground", activityId, abort: () => controller.abort() });
+        const progress = new ProgressDelivery(socket);
+        try {
+            let result: unknown;
+            if (message.capability === LOCAL_SKILLS_CAPABILITY) {
+                // Correção C04: `handleLocalSkillsExec` JÁ devolve um envelope `exec-result`.
+                // Reencapsulá-lo quebrava o contrato e fazia o backend rejeitar como invalid_response.
+                const envelope = await handleLocalSkillsExec(requestId, message.payload, localSkills);
+                registry.finish(requestId, envelope.ok ? "completed" : "failed");
+                if (envelope.ok) {
+                    emitResult(socket, { type: "exec-result", requestId, ok: true, result: envelope.result }, requestId);
+                } else {
+                    emitResult(socket, { type: "exec-result", requestId, ok: false, error: envelope.error ?? "skills_unsupported", errorCode: "LOCAL_OPERATION_FAILED" }, requestId);
+                }
+                return;
+            } else if (message.capability === AUTOMATION_CAPABILITY) {
+                if (!automation) {
+                    registry.finish(requestId, "failed");
+                    emitResult(socket, { type: "exec-result", requestId, ok: false, error: "automation_unsupported", errorCode: "UNSUPPORTED_CAPABILITY" }, requestId);
+                    return;
+                }
+                await automation.refresh();
+                const automationResult = await automation.engine.run(message.payload as Parameters<typeof automation.engine.run>[0]);
+                registry.finish(requestId, automationResult.ok ? "completed" : "failed");
+                emitResult(socket, {
+                    type: "exec-result",
+                    requestId,
+                    ok: automationResult.ok,
+                    ...(automationResult.ok
+                        ? { result: automationResult.result ?? { status: automationResult.status, executionId: automationResult.executionId } }
+                        : { error: automationResult.error ?? automationResult.errorCode ?? "automation_failed", errorCode: automationResult.errorCode ?? "LOCAL_OPERATION_FAILED" }),
+                }, requestId);
+                return;
+            } else if (message.capability === "shell") {
+                const { command, cwd } = message.payload as { command: string; cwd?: string };
+                if (message.stream === true) {
+                    let sawStdout = false;
+                    let sawStderr = false;
+                    const callbacks: StreamCallbacks = {
+                        onStdoutChunk: (chunk) => {
+                            sawStdout = true;
+                            progress.enqueue({ requestId, activityId, stream: "stdout", offset: chunk.offset, stdoutChunk: chunk.text });
+                            progress.flush();
+                        },
+                        onStderrChunk: (chunk) => {
+                            sawStderr = true;
+                            progress.enqueue({ requestId, activityId, stream: "stderr", offset: chunk.offset, stderrChunk: chunk.text });
+                            progress.flush();
+                        },
+                    };
+                    result = await runCommandInternal(command, cwd, TIMEOUT_MS, callbacks, controller.signal);
+                    if (sawStdout) progress.enqueue({ requestId, activityId, stream: "stdout", offset: 0, stdoutChunk: "", final: true });
+                    if (sawStderr) progress.enqueue({ requestId, activityId, stream: "stderr", offset: 0, stderrChunk: "", final: true });
+                    progress.flush();
+                } else {
+                    result = await runCommandInternal(command, cwd, TIMEOUT_MS, undefined, controller.signal);
+                }
+            } else {
+                result = await dispatchCapability(message.capability, message.payload);
+            }
+            registry.finish(requestId, "completed");
+            emitResult(socket, { type: "exec-result", requestId, ok: true, result }, requestId);
+        } catch (err) {
+            const publicError = publicExecutionError(err);
+            const status = publicError.code === "CANCELLED" ? "cancelled" : "failed";
+            registry.finish(requestId, status);
+            void reportTelemetry("warn", `exec falhou (${publicError.code}): ${safeExecutionDetail(err)}`, { source: "machine-agent" });
+            emitResult(socket, { type: "exec-result", requestId, ok: false, error: publicErrorMessage(err), errorCode: publicError.code }, requestId);
+        } finally {
+            progress.clear();
+        }
+    }
+
+    async function handleExecBackground(message: AgentExecBackgroundRequest, socket: WebSocket): Promise<void> {
+        const { jobId } = message;
+        const activityId = message.activityId ?? `${jobId}:background`;
+        const controller = new AbortController();
+        registry.start({ jobId, kind: "background", activityId, abort: () => controller.abort() });
+        try {
+            if (message.capability !== "shell") {
+                throw new Error(`capability desconhecida: "${message.capability}"`);
+            }
+            const { command, cwd } = message.payload as { command: string; cwd?: string };
+            const result = await runCommandInternal(command, cwd, config.backgroundShellTimeoutMinutes * 60_000, undefined, controller.signal);
+            registry.finish(jobId, "completed");
+            emitResult(socket, { type: "exec-background-result", jobId, ok: true, result }, jobId);
+        } catch (err) {
+            const publicError = publicExecutionError(err);
+            const status = publicError.code === "CANCELLED" ? "cancelled" : "failed";
+            registry.finish(jobId, status);
+            void reportTelemetry("warn", `exec-background falhou (${publicError.code}): ${safeExecutionDetail(err)}`, { source: "machine-agent" });
+            emitResult(socket, { type: "exec-background-result", jobId, ok: false, error: publicErrorMessage(err), errorCode: publicError.code }, jobId);
+        }
     }
 
     void connect();

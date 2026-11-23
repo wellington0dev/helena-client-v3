@@ -2,6 +2,7 @@ import fs from "node:fs";
 import type { EventHub } from "./event-hub.ts";
 import { looseSecrets } from "./harden.ts";
 import type { SessionManager } from "./session-manager.ts";
+import { redact } from "../telemetry.ts";
 
 export interface DoctorCheck {
     name: string;
@@ -32,7 +33,8 @@ export async function runDoctor(deps: DoctorDeps): Promise<{ ok: boolean; versio
             const r = await doFetch(`${deps.backendUrl}/health`, { signal: AbortSignal.timeout(3000) });
             checks.push({ name: "backend", status: r.ok ? "ok" : "warn", detail: r.ok ? `respondeu ${r.status}` : `respondeu ${r.status}` });
         } catch (error) {
-            checks.push({ name: "backend", status: "fail", detail: `inacessível: ${error instanceof Error ? error.message : String(error)}` });
+            // C06: mensagem de fetch pode ecoar URL com ticket/token ou identificador do dono.
+            checks.push({ name: "backend", status: "fail", detail: `inacessível: ${redact(error instanceof Error ? error.message : String(error))}` });
         }
     }
 
@@ -46,7 +48,8 @@ export async function runDoctor(deps: DoctorDeps): Promise<{ ok: boolean; versio
     const loose = looseSecrets(deps.secretPaths.filter((p) => fs.existsSync(p)));
     checks.push(loose.length === 0
         ? { name: "permissões", status: "ok", detail: "segredos legíveis só pelo dono" }
-        : { name: "permissões", status: "warn", detail: `${loose.length} item(ns) com permissão frouxa (ex.: ${loose[0]}) — o daemon corrige no próximo boot` });
+        // C06: nunca devolver o caminho absoluto — ele revela estrutura de diretórios e nome de arquivos de segredo.
+        : { name: "permissões", status: "warn", detail: `${loose.length} item(ns) com permissão frouxa — o daemon corrige no próximo boot` });
 
     const loopback = deps.listenHost === "127.0.0.1" || deps.listenHost === "::1";
     checks.push({ name: "bind da API local", status: loopback ? "ok" : "warn", detail: loopback ? "loopback" : `${deps.listenHost} (exposto fora do loopback — só o token local protege)` });

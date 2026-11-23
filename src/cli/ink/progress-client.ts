@@ -5,6 +5,8 @@
  * o Node 22, sem depender do pacote `ws`).
  */
 
+import { isWsTicket } from "../../ws-ticket.ts";
+
 export type PlanStepStatus = "pending" | "in_progress" | "completed" | "failed" | "cancelled";
 
 export interface PlanStep {
@@ -53,33 +55,57 @@ export interface ProgressHub {
 }
 
 /**
- * Conecta UMA VEZ e devolve um hub multi-assinante — `app.ts` cria a
- * conexão (uma só, no topo) e telas específicas (ex: detalhe de um
- * Project) assinam os MESMOS eventos sem abrir outro WebSocket. Nunca
- * lança — falha de conexão só significa "sem indicador ao vivo", o chat
- * continua funcionando via REST normalmente.
+ * Ticket de 60 s para o handshake do WS de progresso. O JWT de sessão de 24 h
+ * NUNCA entra na querystring — ele vai no header Authorization desta troca.
  */
-export function connectProgress(backendUrl: string, token: string): ProgressHub {
-    const wsUrl = `${backendUrl.replace(/^http/, "ws")}/ws/chat-progress?token=${encodeURIComponent(token)}`;
+export async function requestWsTicket(backendUrl: string, accessToken: string): Promise<string | undefined> {
+    try {
+        const response = await fetch(`${backendUrl.replace(/\/$/, "")}/auth/ws-ticket`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${accessToken}` },
+        });
+        if (!response.ok) return undefined;
+        const body = await response.json() as { ticket?: unknown };
+        return typeof body.ticket === "string" && body.ticket.length > 0 ? body.ticket : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+/**
+ * Conecta UMA VEZ e devolve um hub multi-assinante — `app.ts` cria a
+ * conexão (uma só, no topo) e telas específicas assinam os MESMOS eventos sem abrir outro WebSocket.
+ * Nunca lança — falha de conexão só significa "sem indicador ao vivo", o chat continua via REST.
+ */
+export function connectProgress(
+    backendUrl: string,
+    getTicket: () => string | undefined | Promise<string | undefined>,
+): ProgressHub {
     const listeners = new Set<(event: ChatProgressEvent) => void>();
     let closed = false;
     let socket: WebSocket | undefined;
 
-    try {
-        socket = new WebSocket(wsUrl);
-        socket.addEventListener("message", (event) => {
-            let parsed: ChatProgressEvent;
-            try {
-                parsed = JSON.parse(event.data.toString());
-            } catch {
-                return; // Evento malformado — ignora, nunca derruba o CLI por isso.
-            }
-            for (const listener of listeners) listener(parsed);
-        });
-        socket.addEventListener("error", () => socket?.close());
-    } catch {
-        // Sem indicador ao vivo — o chat continua funcionando via REST puro.
-    }
+    void (async () => {
+        let ticket: string | undefined;
+        try { ticket = await getTicket(); } catch { ticket = undefined; }
+        if (closed || !ticket || !isWsTicket(ticket)) return;
+        const wsUrl = `${backendUrl.replace(/^http/, "ws")}/ws/chat-progress?token=${encodeURIComponent(ticket)}`;
+        try {
+            socket = new WebSocket(wsUrl);
+            socket.addEventListener("message", (event) => {
+                let parsed: ChatProgressEvent;
+                try {
+                    parsed = JSON.parse(event.data.toString());
+                } catch {
+                    return; // Evento malformado — ignora, nunca derruba o CLI por isso.
+                }
+                for (const listener of listeners) listener(parsed);
+            });
+            socket.addEventListener("error", () => socket?.close());
+        } catch {
+            // Sem indicador ao vivo — o chat continua funcionando via REST puro.
+        }
+    })();
 
     return {
         subscribe(onEvent) {

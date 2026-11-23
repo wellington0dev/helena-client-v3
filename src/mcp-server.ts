@@ -7,6 +7,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { globFiles, grepFiles, listFiles, previewDiff, readFile, searchFiles, writeFile, type FileEdit } from "./local-files.ts";
 import { captureError } from "./telemetry.ts";
+import { publicExecutionError } from "./execution/error-redaction.ts";
 
 /**
  * MCP Server que expõe as capacidades locais do client/ (list/read/search/grep/glob/write/preview de arquivo) pra
@@ -209,8 +210,12 @@ function createMcpServer(): Server {
                     throw new Error(`Tool desconhecida: ${name}`);
             }
         } catch (err) {
+            // D4: o erro original pode conter caminho absoluto, argv ou segredo. Ele fica
+            // SOMENTE no diagnóstico local redigido; o chamador recebe código estável + mensagem fixa.
+            captureError("mcp-server", `tool ${name} falhou`, err);
+            const publicError = publicExecutionError(err);
             return {
-                content: [{ type: "text", text: `Erro: ${err instanceof Error ? err.message : String(err)}` }],
+                content: [{ type: "text", text: `Erro ${publicError.code}: ${publicError.message}` }],
                 isError: true,
             };
         }
@@ -232,8 +237,14 @@ export async function startMcpServer(): Promise<void> {
     const transport = new StdioServerTransport();
     console.error("[MCP Server] conectando transporte...");
     
+    // D4: NUNCA despejar a mensagem MCP crua — `params.arguments` carrega paths,
+    // conteúdo de arquivo e tokens. Logamos só o método (identificador curto e fixo),
+    // sem id correlacionável nem argumentos. Erros de transporte seguem via captureError.
     transport.onmessage = (msg) => {
-        console.error("[MCP Server] Received message:", JSON.stringify(msg));
+        const method = msg && typeof msg === "object" && "method" in msg
+            ? String((msg as { method?: unknown }).method ?? "").slice(0, 64)
+            : "";
+        if (method) console.error("[MCP Server] mensagem:", method);
     };
     
     transport.onclose = () => {

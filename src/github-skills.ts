@@ -38,8 +38,19 @@ export interface GitHubSkillCatalog {
 export interface GitHubSkillFile extends GitHubSkillCandidate {
     source: string;
     sourceRevision: string;
+    /** SHA do commit resolvido — uso INTERNO do Client; nunca entra no protocolo de wire. */
+    commit: string;
     instructions: string;
     markdown: string;
+}
+
+/** Dados de proveniência devolvidos ao gerenciador local, sem tocar no formato da resposta WS. */
+export interface GitHubSkillInstallResult {
+    markdown: string;
+    source: string;
+    sourceRevision: string;
+    skillPath: string;
+    commit: string;
 }
 
 interface TreeEntry {
@@ -225,12 +236,18 @@ export class GitHubSkillImporter {
             ...candidate,
             source: `https://github.com/${parsed.owner}/${parsed.repo}/tree/${catalog.ref.split("/").map(encodeURIComponent).join("/")}${encodedSkillPath}`,
             sourceRevision,
+            commit: catalog.commit,
             instructions,
             markdown,
         };
     }
 
     async installSource(source: string, skillPath: string, expectedRevision: string, allowUnsupportedFiles = false): Promise<string> {
+        return (await this.installSourceDetailed(source, skillPath, expectedRevision, allowUnsupportedFiles)).markdown;
+    }
+
+    /** Mesma validação de `installSource`, mas devolve a proveniência para persistência local (D6). */
+    async installSourceDetailed(source: string, skillPath: string, expectedRevision: string, allowUnsupportedFiles = false): Promise<GitHubSkillInstallResult> {
         const preview = await this.preview(source, skillPath);
         if (preview.unsupportedFiles.length && !allowUnsupportedFiles) {
             throw new GitHubSkillImportError("unsupported_files", `Esta skill depende ou contém arquivos auxiliares não instalados pelo Helena: ${preview.unsupportedFiles.join(", ")}.`);
@@ -238,7 +255,13 @@ export class GitHubSkillImporter {
         if (preview.sourceRevision !== expectedRevision) {
             throw new GitHubSkillImportError("not_found", "A skill mudou desde a prévia. Faça uma nova prévia antes de instalar.");
         }
-        return preview.markdown;
+        return {
+            markdown: preview.markdown,
+            source: preview.source,
+            sourceRevision: preview.sourceRevision,
+            skillPath: preview.skillPath,
+            commit: preview.commit,
+        };
     }
 
     private resolveLocator(locator: string[] | undefined, branches: Array<{ name: string; commit: { sha: string } }>, defaultBranch?: string): { ref?: string; path: string } {

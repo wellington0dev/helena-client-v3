@@ -18,6 +18,41 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 const LIST_TOOLS_TIMEOUT_MS = 8000;
 const CALL_TOOL_TIMEOUT_MS = 20_000;
 
+/**
+ * D3: uma conexão MCP `machine` é configurada pelo dono e pode apontar de propósito
+ * para localhost/rede privada — isso é legítimo e o guard SSRF do BACKEND não se
+ * aplica aqui (ver comentário no topo). O que NÃO é legítimo é (a) um esquema
+ * arbitrário, (b) credenciais embutidas na URL e, sobretudo, (c) um redirect que
+ * reenvie o `Authorization` do tenant para OUTRO host (ex.: metadata 169.254.169.254
+ * ou rede interna). `redirect: "error"` corta (c) na raiz: nenhum 3xx é seguido,
+ * então o header só chega ao host original. O backend continua com o guard no
+ * caminho direto — aqui só endurecemos o transporte.
+ */
+export class UnsafeMcpUrlError extends Error {
+    readonly code: "invalid_url" | "unsafe_scheme" | "embedded_credentials";
+    constructor(code: "invalid_url" | "unsafe_scheme" | "embedded_credentials") {
+        super(code);
+        this.name = "UnsafeMcpUrlError";
+        this.code = code;
+    }
+}
+
+export function validateMcpHttpUrl(rawUrl: string): URL {
+    let url: URL;
+    try {
+        url = new URL(rawUrl);
+    } catch {
+        throw new UnsafeMcpUrlError("invalid_url");
+    }
+    if (url.protocol !== "http:" && url.protocol !== "https:") {
+        throw new UnsafeMcpUrlError("unsafe_scheme");
+    }
+    if (url.username || url.password) {
+        throw new UnsafeMcpUrlError("embedded_credentials");
+    }
+    return url;
+}
+
 export interface McpToolDescriptor {
     name: string;
     description?: string;
@@ -28,8 +63,12 @@ async function connect(serverUrl: string, authToken?: string): Promise<Client> {
     const local = serverUrl.startsWith("stdio://") ? await resolveStdioServer(serverUrl) : undefined;
     const transport = local
         ? new StdioClientTransport({ ...local, env: { ...getDefaultEnvironment(), ...local.env }, stderr: "ignore" })
-        : new StreamableHTTPClientTransport(new URL(serverUrl), {
-            ...(authToken && { requestInit: { headers: { Authorization: `Bearer ${authToken}` } } }),
+        : new StreamableHTTPClientTransport(validateMcpHttpUrl(serverUrl), {
+            requestInit: {
+                // NUNCA seguir redirect: um 3xx para outro host reenviaria o Bearer do tenant.
+                redirect: "error",
+                ...(authToken && { headers: { Authorization: `Bearer ${authToken}` } }),
+            },
         });
     const client = new Client({ name: "helena-machine-agent", version: "1.0.0" });
     try {

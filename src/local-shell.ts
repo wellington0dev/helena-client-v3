@@ -5,50 +5,38 @@ import path from "path";
 import { randomUUID } from "crypto";
 import { config } from "./config.ts";
 import { checkPathAccess } from "./local-api/path-policy.ts";
+import { IncrementalTextReader } from "./execution/incremental-reader.ts";
 
 /**
  * Porta de cli/src/exec/shell.ts#runCommand (que por sua vez veio de
- * backend/src/helpers/shell.ts) — sem `emitActivity` (mecanismo do
- * streaming de chat do backend single-owner, inerte fora daquele
- * contexto). A classificação de comando seguro (allowlist/confirmação) é
- * do backend-v2, não daqui — este módulo só executa o que já foi aprovado.
+ * backend/src/helpers/shell.ts) — sem `emitActivity`. A classificação de comando seguro
+ * (allowlist/confirmação) é do backend, não daqui — este módulo só executa o que já foi aprovado.
  *
- * Windows: roda via PowerShell (powershell.exe), não o cmd.exe que exec()
- * usaria por default.
+ * Windows: roda via PowerShell (powershell.exe), não o cmd.exe que exec() usaria por default.
  *
- * stdout/stderr vão pra ARQUIVO temporário, não pra um pipe (`exec`/
- * `execFile` usavam pipe) — dois bugs reais pegos ao vivo com um comando
- * que sobe processo em segundo plano (`comando &`, ex: `python3 -m
- * http.server 8080 &`):
+ * stdout/stderr vão pra ARQUIVO temporário, não pra um pipe (`exec`/`execFile` usavam pipe) — dois
+ * bugs reais pegos ao vivo com um comando que sobe processo em segundo plano (`comando &`):
  *
- * 1. O processo em segundo plano herda o MESMO stdout/stderr do processo
- *    que rodamos. Um PIPE só sinaliza EOF quando TODO processo que o
- *    segura fecha — nunca, nesse caso, já que o processo em segundo
- *    plano continua vivo de propósito. `exec`/`execFile` esperam esse
- *    EOF antes de resolver, então travavam até `TIMEOUT_MS` mesmo o
- *    comando tendo "terminado" na prática.
- * 2. Mesmo resolvendo mais cedo (via `spawn` + evento `exit`, que dispara
- *    quando o PROCESSO em si termina) e soltando nosso lado do pipe, o
- *    processo em segundo plano ainda segura o OUTRO lado — daí em diante,
- *    toda escrita dele nesse pipe (sem leitor nenhum) vira EPIPE/SIGPIPE
- *    do lado dele. Foi exatamente o que quebrou um `python3 -m
- *    http.server` real: toda requisição tenta logar no stdout, recebe
- *    EPIPE, e a resposta HTTP vem vazia/quebrada. ARQUIVO não tem esse
- *    problema — escrever num arquivo cujo leitor "desistiu" simplesmente
- *    funciona (não existe "sem leitor" pra arquivo comum), então um
- *    processo em segundo plano nunca quebra por causa da nossa limpeza.
+ * 1. O processo em segundo plano herda o MESMO stdout/stderr. Um PIPE só sinaliza EOF quando TODO
+ *    processo que o segura fecha — nunca, nesse caso. `exec`/`execFile` travavam até o timeout.
+ * 2. Mesmo resolvendo via evento `exit`, o processo em segundo plano ainda segura o OUTRO lado do
+ *    pipe; toda escrita vira EPIPE/SIGPIPE dele. ARQUIVO não tem esse problema.
+ *
+ * C02: leitura incremental por offset (sem duplicação de chunk) e cancelamento real por
+ * `AbortSignal` — matar o processo (e sua árvore no Windows) em vez de tratar timeout/race como
+ * prova de interrupção.
  */
 
 const TIMEOUT_MS = 30_000;
 const MAX_OUTPUT_CHARS = 20_000;
-/** Teto de LEITURA do arquivo — bem maior que MAX_OUTPUT_CHARS (só o teto de EXIBIÇÃO), evita carregar uma saída gigante inteira na memória só pra truncar depois. */
+/** Teto de LEITURA do arquivo — bem maior que MAX_OUTPUT_CHARS (só o teto de EXIBIÇÃO). */
 const MAX_READ_BYTES = 10 * 1024 * 1024;
 
 function truncate(text: string): string {
     return text.length > MAX_OUTPUT_CHARS ? text.slice(0, MAX_OUTPUT_CHARS) + `\n... (saída truncada, ${text.length - MAX_OUTPUT_CHARS} caracteres a mais)` : text;
 }
 
-/** Resolve "~" pro home do usuário — cross-platform via os.homedir() (funciona também no formato "~\\x" do Windows). */
+/** Resolve "~" pro home do usuário — cross-platform via os.homedir(). */
 export function expandHome(cwd: string | undefined): string | undefined {
     if (!cwd) return cwd;
     if (cwd === "~") return os.homedir();
@@ -57,7 +45,7 @@ export function expandHome(cwd: string | undefined): string | undefined {
     return cwd;
 }
 
-/** Lê no máximo MAX_READ_BYTES do arquivo (nunca carrega um arquivo gigante inteiro só pra truncar depois) — "" se o arquivo não existir/não puder ser lido. */
+/** Lê no máximo MAX_READ_BYTES do arquivo — "" se o arquivo não existir/não puder ser lido. */
 function readCapped(filePath: string): string {
     let fd: number | undefined;
     try {
@@ -70,60 +58,72 @@ function readCapped(filePath: string): string {
         return "";
     } finally {
         if (fd !== undefined) {
-            try {
-                fs.closeSync(fd);
-            } catch {
-                // já fechado/inválido — nada a fazer.
-            }
+            try { fs.closeSync(fd); } catch { /* já fechado */ }
         }
     }
 }
 
 function cleanupFile(filePath: string): void {
-    try {
-        fs.unlinkSync(filePath);
-    } catch {
-        // Um processo em segundo plano ainda pode ter o fd aberto — unlink
-        // com o arquivo em uso é seguro no Unix (o espaço só é liberado de
-        // verdade quando o último fd fechar); se já não existir, também
-        // não há nada a fazer.
-    }
+    try { fs.unlinkSync(filePath); } catch { /* fd aberto em segundo plano ou já removido */ }
 }
 
 export function runCommand(command: string, cwd?: string, timeoutMs: number = TIMEOUT_MS): Promise<{ stdout: string; stderr: string; code: number | null }> {
     return runCommandInternal(command, cwd, timeoutMs);
 }
 
-export interface StreamCallbacks {
-    onStdoutChunk?: (chunk: string) => void;
-    onStderrChunk?: (chunk: string) => void;
+/** Chunk incremental: `offset` é a posição final no arquivo, nunca conteúdo acumulado. */
+export interface StreamChunk {
+    text: string;
+    offset: number;
 }
 
-/** Versão interna que aceita callbacks de streaming opcionais. */
+export interface StreamCallbacks {
+    onStdoutChunk?: (chunk: StreamChunk) => void;
+    onStderrChunk?: (chunk: StreamChunk) => void;
+}
+
+function abortError(): Error {
+    const error = new Error("Operação cancelada.");
+    error.name = "AbortError";
+    return error;
+}
+
+/** Mata o processo e, no Windows, a árvore inteira (PowerShell costuma deixar filhos órfãos). */
+function terminateProcess(child: ReturnType<typeof spawn>): void {
+    const pid = child.pid;
+    if (!pid) return;
+    if (process.platform === "win32") {
+        const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], { stdio: "ignore", windowsHide: true });
+        killer.on("error", () => { try { child.kill(); } catch { /* já morto */ } });
+        return;
+    }
+    try {
+        // `detached: true` no spawn POSIX torna o filho líder de grupo; matar -pid alcança netos.
+        process.kill(-pid, "SIGTERM");
+    } catch {
+        try { child.kill("SIGTERM"); } catch { /* já morto */ }
+    }
+}
+
+/** Versão interna que aceita callbacks de streaming e um sinal de cancelamento real. */
 export function runCommandInternal(
     command: string,
     cwd?: string,
     timeoutMs: number = TIMEOUT_MS,
-    callbacks?: StreamCallbacks
+    callbacks?: StreamCallbacks,
+    signal?: AbortSignal,
 ): Promise<{ stdout: string; stderr: string; code: number | null }> {
-    const spawnOpts = { cwd: expandHome(cwd) };
+    const spawnOpts = { cwd: expandHome(cwd), detached: process.platform !== "win32" };
 
-    // Diretório de trabalho numa pasta protegida (~/.ssh, deniedPaths, fora de allowedDirs) é recusado (2026-09-24).
-    // Não é uma política de caminhos do COMANDO (shell não dá pra checar de forma confiável — por isso segue só do
-    // dono e com aprovação); só impede o atalho óbvio de "rodar dentro" de uma pasta protegida.
+    if (signal?.aborted) return Promise.reject(abortError());
+
+    // Diretório de trabalho numa pasta protegida é recusado. Não é política do COMANDO (shell não
+    // dá pra checar de forma confiável) — só impede o atalho óbvio de "rodar dentro" dela.
     if (spawnOpts.cwd !== undefined) {
         const check = checkPathAccess(path.resolve(spawnOpts.cwd), { allowedDirs: config.allowedDirs, deniedPaths: config.deniedPaths, extraDeniedDirs: [path.resolve(config.whatsappAuthDir)] });
         if (!check.ok) return Promise.resolve({ stdout: "", stderr: `Acesso negado ao diretório de trabalho: ${check.reason}.`, code: null });
     }
 
-    // `cwd` inexistente ANTES do spawn — sem isso, vira "spawn /bin/sh ENOENT"
-    // (o Node reporta a falha de chdir como se fosse o shell que não existe,
-    // não o diretório) — confuso o bastante pro agente de dev nunca entender
-    // o motivo real. Um Project novo tem `rootDirectory` (o cwd default de
-    // todo comando sem cwd explícito, ver dev-team-shell.tools.ts) que ainda
-    // NÃO existe no disco — é o caso normal, não um erro, então cria em vez
-    // de recusar. Só vira erro (claro, desta vez) se a criação em si falhar
-    // de verdade (permissão, caminho inválido tipo um arquivo no meio).
     if (spawnOpts.cwd !== undefined && !fs.existsSync(spawnOpts.cwd)) {
         try {
             fs.mkdirSync(spawnOpts.cwd, { recursive: true });
@@ -138,66 +138,62 @@ export function runCommandInternal(
     const stderrPath = `${tmpBase}.err`;
     const stdoutFd = fs.openSync(stdoutPath, "w");
     const stderrFd = fs.openSync(stderrPath, "w");
+    const stdoutReader = new IncrementalTextReader();
+    const stderrReader = new IncrementalTextReader();
 
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
         const child =
             process.platform === "win32"
-                ? // PowerShell 5.1 (powershell.exe): sempre presente no Windows, ao
-                  // contrário do pwsh.exe (PS7, não garantido).
-                  spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], { ...spawnOpts, stdio: ["ignore", stdoutFd, stderrFd] })
+                ? spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], { ...spawnOpts, stdio: ["ignore", stdoutFd, stderrFd] })
                 : spawn(command, { ...spawnOpts, shell: true, stdio: ["ignore", stdoutFd, stderrFd] });
 
         let systemError = "";
         let settled = false;
+        let cancelled = false;
 
         const timer = setTimeout(() => {
             systemError = `comando excedeu o tempo limite (${timeoutMs / 1000}s)`;
-            child.kill();
+            terminateProcess(child);
         }, timeoutMs);
 
-        // Streaming: leia os arquivos periodicamente e chame callbacks
+        const onAbort = () => {
+            if (settled || cancelled) return;
+            cancelled = true;
+            terminateProcess(child);
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+
+        const emitChunk = (reader: IncrementalTextReader, file: string, emit?: (chunk: StreamChunk) => void) => {
+            const { text, offset } = reader.read(file);
+            if (text && emit) emit({ text, offset });
+        };
+
         const streamInterval = callbacks ? setInterval(() => {
-            if (callbacks.onStdoutChunk) {
-                const chunk = readCapped(stdoutPath);
-                if (chunk) callbacks.onStdoutChunk(chunk);
-            }
-            if (callbacks.onStderrChunk) {
-                const chunk = readCapped(stderrPath);
-                if (chunk) callbacks.onStderrChunk(chunk);
-            }
-        }, 200) : null; // 5x por segundo
+            emitChunk(stdoutReader, stdoutPath, callbacks.onStdoutChunk);
+            emitChunk(stderrReader, stderrPath, callbacks.onStderrChunk);
+        }, 200) : null;
 
         function finish(code: number | null): void {
             if (settled) return;
             settled = true;
             clearTimeout(timer);
+            signal?.removeEventListener("abort", onAbort);
             if (streamInterval) clearInterval(streamInterval);
 
-            // Fecha NOSSOS fds — um processo em segundo plano que ainda os
-            // segura continua escrevendo num arquivo de verdade, nunca
-            // quebra por EPIPE só porque paramos de nos importar (ver doc
-            // do módulo).
-            try {
-                fs.closeSync(stdoutFd);
-            } catch {
-                // já fechado — nada a fazer.
-            }
-            try {
-                fs.closeSync(stderrFd);
-            } catch {
-                // já fechado — nada a fazer.
+            // Fecha NOSSOS fds — um processo em segundo plano que ainda os segura continua
+            // escrevendo num arquivo de verdade, nunca quebra por EPIPE só porque paramos de olhar.
+            for (const fd of [stdoutFd, stderrFd]) {
+                try { fs.closeSync(fd); } catch { /* já fechado */ }
             }
 
-            // Leitura final
+            // Última leitura: offset + flush garante que nenhum byte final seja repetido/perdido.
             if (callbacks) {
-                if (callbacks.onStdoutChunk) {
-                    const chunk = readCapped(stdoutPath);
-                    if (chunk) callbacks.onStdoutChunk(chunk);
-                }
-                if (callbacks.onStderrChunk) {
-                    const chunk = readCapped(stderrPath);
-                    if (chunk) callbacks.onStderrChunk(chunk);
-                }
+                emitChunk(stdoutReader, stdoutPath, callbacks.onStdoutChunk);
+                emitChunk(stderrReader, stderrPath, callbacks.onStderrChunk);
+                const stdoutTail = stdoutReader.flush();
+                const stderrTail = stderrReader.flush();
+                if (stdoutTail) callbacks.onStdoutChunk?.({ text: stdoutTail, offset: stdoutReader.currentOffset });
+                if (stderrTail) callbacks.onStderrChunk?.({ text: stderrTail, offset: stderrReader.currentOffset });
             }
 
             const stdout = readCapped(stdoutPath);
@@ -205,6 +201,10 @@ export function runCommandInternal(
             cleanupFile(stdoutPath);
             cleanupFile(stderrPath);
 
+            if (cancelled) {
+                reject(abortError());
+                return;
+            }
             resolve({
                 stdout: truncate(stdout),
                 stderr: truncate(systemError ? [stderr, `[erro de sistema] ${systemError}`].filter(Boolean).join("\n") : stderr),

@@ -26,6 +26,8 @@ export interface MachineAgentState {
     status: ChannelStatus;
     machineName?: string;
     error?: string;
+    /** C05: carimbo do ÚLTIMO frame realmente recebido do backend. Nunca inferido de "processo local está rodando". */
+    lastMessageAt?: string;
 }
 
 export interface ClientState {

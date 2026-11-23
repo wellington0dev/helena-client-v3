@@ -36,7 +36,7 @@ import { config } from "../../config.ts";
 import { formatToolCall, formatToolResult } from "./format-tool-call.ts";
 import { spendingLines, type SpendingInfo } from "./sidebar-spending.ts";
 import { historyItem, noticeItem, toolCallItem, toolResultItem, type HistoryItem } from "./history-item.ts";
-import { connectProgress, type ChatProgressEvent, type AgentPlan, type PlanStep } from "./progress-client.ts";
+import { connectProgress, requestWsTicket, type ChatProgressEvent, type AgentPlan, type PlanStep } from "./progress-client.ts";
 import { composeFormAnswer, composeSelectAnswer, findLatestAnswerable, measureFormAnswer, measureSelectAnswer } from "./interactive-answer.ts";
 import { Form } from "./form.ts";
 import { SelectMenu, type SelectMenuItem } from "./select-menu.ts";
@@ -647,7 +647,7 @@ export function App(props: AppProps): React.ReactElement {
 
 
     React.useEffect(() => {
-        const hub = connectProgress(backendUrl, token);
+        const hub = connectProgress(backendUrl, () => requestWsTicket(backendUrl, token));
         const unsubscribe = hub.subscribe((event: ChatProgressEvent) => {
             // tool_call/turn_start/tool_stream só fazem sentido DENTRO de um turno que ESTE
             // cliente disparou (senão vira ruído de um turno de outra sessão/

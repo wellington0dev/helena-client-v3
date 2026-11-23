@@ -67,6 +67,15 @@ type GuardedPath = { ok: true; path: string } | { ok: false; error: string };
  * política. Aqui a operação usa SEMPRE o caminho validado, e revalidamos
  * logo antes do uso para fechar a janela TOCTOU.
  */
+/**
+ * C04: exportação aditiva da mesma validação usada pelas capabilities legadas.
+ * Automações passam SOMENTE a política local do proprietário aqui — nunca uma
+ * `NarrowPolicy` vinda de payload remoto (`allowAllDirs` continua interno).
+ */
+export function resolveGuardedPath(target: string, narrow?: NarrowPolicy, kind: "file" | "dir" = "dir"): GuardedPath {
+    return guardPath(target, narrow, kind);
+}
+
 function guardPath(target: string, narrow?: NarrowPolicy, kind: "file" | "dir" = "dir"): GuardedPath {
     const base = checkPathAccess(target, policy(narrow?.allowAllDirs));
     if (!base.ok) return { ok: false, error: `Acesso negado: ${base.reason}.` };

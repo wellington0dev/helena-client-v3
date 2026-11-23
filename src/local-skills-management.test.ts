@@ -38,7 +38,14 @@ test("preview and install flow writes the selected GitHub skill to the local lib
         assert.equal(installed.skillId, "external-design");
         const library = await manager.list();
         assert.deepEqual(library.map((skill) => skill.skillId), ["external-design"]);
-        assert.match(fs.readFileSync(path.join(root, "skills", "external-design", "SKILL.md"), "utf8"), /explicit constraints/);
+        const skillDir = path.join(root, "skills", "external-design");
+        assert.match(fs.readFileSync(path.join(skillDir, "SKILL.md"), "utf8"), /explicit constraints/);
+        // D6: origem e revisão remota são persistidas como NÃO verificadas.
+        const state = JSON.parse(fs.readFileSync(path.join(skillDir, ".helena-state.json"), "utf8"));
+        assert.equal(state.provenance.provenance, "github-unverified");
+        assert.equal(state.provenance.sourceRevision, String(selected.sourceRevision));
+        assert.equal(state.provenance.source, String(selected.source));
+        assert.equal(state.provenance.signature, undefined);
     } finally {
         fs.rmSync(root, { recursive: true, force: true });
     }

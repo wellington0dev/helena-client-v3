@@ -1,4 +1,5 @@
 import type { EventHub } from "./event-hub.ts";
+import { accountIdFromJwt } from "../notifications/notification-account.ts";
 
 /**
  * Dono das credenciais de USUÁRIO do backend (access JWT + refresh token). A TUI nunca vê nenhum dos dois: ela
@@ -26,8 +27,13 @@ export interface SessionManagerOptions {
     fetchImpl?: typeof fetch;
     /** Chamado (sem esperar) depois de login/registro bem-sucedido — ex.: provisionar o token de dispositivo. */
     onLogin?: (accessToken: string, session: { hasRefreshToken: boolean }) => void | Promise<void>;
-    /** Desliga integrações locais quando a sessão é revogada ou expira. */
-    onLogout?: () => void | Promise<void>;
+    /**
+     * Desliga integrações locais quando a sessão é revogada ou expira.
+     * C06: recebe o `accountId` do JWT que está sendo descartado — o estado global
+     * já foi limpo quando este callback roda, e apagar o histórico ERRADO (ou nenhum)
+     * deixaria dados do dono anterior visíveis para o próximo usuário.
+     */
+    onLogout?: (accountId?: string) => void | Promise<void>;
     /** Nome desta máquina, enviado no login só pra o usuário reconhecer a sessão em `GET /auth/sessions`. */
     deviceLabel?: string;
     /** Renova quando faltar menos que isto pro access token expirar (padrão 60 s). */
@@ -112,9 +118,10 @@ export function createSessionManager(options: SessionManagerOptions): SessionMan
     }
 
     function expire(): void {
+        const previousAccount = accountIdFromJwt(token);
         setSession(undefined);
         hub.publish("session.expired", { reason: "backend_401" });
-        void Promise.resolve(options.onLogout?.()).catch(() => undefined);
+        void Promise.resolve(options.onLogout?.(previousAccount)).catch(() => undefined);
     }
 
     async function authenticate(path: string, body: Record<string, unknown>): Promise<{ user: unknown }> {
@@ -187,8 +194,9 @@ export function createSessionManager(options: SessionManagerOptions): SessionMan
         register: (email, password, displayName) => authenticate("/auth/register", { email, password, ...(displayName ? { displayName } : {}) }),
         logout() {
             const rt = refreshToken;
+            const previousAccount = accountIdFromJwt(token);
             setSession(undefined);
-            void Promise.resolve(options.onLogout?.()).catch(() => undefined);
+            void Promise.resolve(options.onLogout?.(previousAccount)).catch(() => undefined);
             // avisa o backend (revoga a família) sem esperar nem falhar por isso
             if (rt) void doFetch(`${backendBaseUrl()}/auth/logout`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ refreshToken: rt }), signal: AbortSignal.timeout(5_000) }).catch(() => undefined);
         },

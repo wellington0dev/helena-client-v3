@@ -52,6 +52,17 @@ export function ensureDeviceCredential(identity: DeviceIdentity): DeviceIdentity
     return updated;
 }
 
+/**
+ * Remove a credencial durável e a prova de posse local após revogação/expiração.
+ * Mantém `deviceId`/`backendUrl` apenas para auditoria — o fluxo de pareamento
+ * recria uma identidade nova ao ver status terminal (ver `device-pairing.ts:60`).
+ */
+export function clearDeviceCredential(): void {
+    const current = loadDeviceIdentity();
+    if (!current || (!current.credential && !current.possessionSecret)) return;
+    saveDeviceIdentity({ deviceId: current.deviceId, backendUrl: current.backendUrl });
+}
+
 export function saveDeviceIdentity(identity: DeviceIdentity): void {
     const file = deviceIdentityPath();
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });

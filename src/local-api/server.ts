@@ -12,6 +12,7 @@ import type { EventHub, HubEvent } from "./event-hub.ts";
 import { rotateLocalToken, tokensMatch } from "./local-token.ts";
 import { payloadTooLarge, readBody, sendJson } from "./http-utils.ts";
 import { HttpError, type SessionManager } from "./session-manager.ts";
+import { redact } from "../telemetry.ts";
 import { localDocuments, type LocalDocumentWorkspace } from "../local-documents/local-document-workspace.ts";
 
 /** Versão do contrato `/v1`. A TUI recusa daemon com `apiVersion` maior que o que conhece. */
@@ -39,6 +40,50 @@ export interface LocalApiOptions {
   webRoot?: string;
   /** Document Workspace local. Ausente ⇒ lazy singleton (mesma instância das capabilities). */
   documents?: LocalDocumentWorkspace;
+  /** Sinaliza ao `/health` que o shutdown começou (sonda do Electron deixa de reusar o daemon). */
+  isShuttingDown?: () => boolean;
+  /** Centro de notificações nativo (C03). Ausente ⇒ rotas respondem 501. */
+  notifications?: NotificationsController;
+  /** Runtime de automação local (C04). Ausente ⇒ rotas respondem 501. */
+  automation?: AutomationController;
+  /** Centro de controle local (C05). Somente leitura; ausente ⇒ 501. */
+  executionStatus?: ExecutionStatusController;
+  /** Retrato sanitizado do daemon para o desktop (C05). Ausente ⇒ 501. */
+  desktopStatus?: () => unknown;
+}
+
+/** O centro de controle NUNCA altera o runtime: só lê o registro C02 e pede abort real. */
+export interface ExecutionStatusController {
+  snapshot(): { active: unknown[]; recent: unknown[] };
+  cancel(correlationId: string): boolean;
+}
+
+/** O renderer nunca recebe tokens de aprovação: a aprovação acontece no daemon. */
+export interface AutomationController {
+  describe(): unknown;
+  skills(): unknown[];
+  refresh(): Promise<unknown[]>;
+  policy(): unknown;
+  history(limit?: number): unknown[];
+  previews(): unknown[];
+  run(request: unknown): Promise<{ ok: boolean; status: string; errorCode?: string }>;
+  approve(previewId: string): Promise<{ ok: boolean; code?: string; reason?: string; result?: unknown }>;
+  reject(previewId: string): boolean;
+  /** C05: revoga um grant na política efetiva; a aprovação visual sozinha nunca altera a autorização. */
+  revokeGrant?(grantId: string): { ok: boolean; code?: string };
+}
+
+/** O renderer nunca recebe tokens de ação: eles ficam no daemon e voltam só como rota autorizada. */
+export interface NotificationsController {
+  list(query: { limit?: number; offset?: number; unreadOnly?: boolean }): { items: unknown[]; total: number };
+  unreadCount(): number;
+  preferences(): unknown;
+  patchPreferences(patch: Record<string, unknown>): { ok: boolean; preferences?: unknown; errors?: string[] };
+  markRead(id: string): boolean;
+  dismiss(id: string): boolean;
+  open(token: string): { ok: boolean; route?: string; reason?: string };
+  consumePendingRoute(): string | undefined;
+  clear(): void;
 }
 
 export interface ChannelsController {
@@ -280,6 +325,125 @@ export function startLocalApi(options: LocalApiOptions): Server {
     return deny(res, 404, "not_found", "Rota de canal desconhecida.");
   }
 
+  /** Automação local C04: todas as rotas exigem o token local (autorização antes de qualquer efeito). */
+  async function handleAutomation(
+    req: IncomingMessage,
+    res: ServerResponse,
+    path: string,
+    url: URL,
+  ): Promise<boolean> {
+    const controller = options.automation;
+    if (!controller) {
+      deny(res, 501, "not_implemented", "Automação local indisponível.");
+      return true;
+    }
+    const method = req.method ?? "GET";
+    if (path === "/v1/automation/skills" && method === "GET") {
+      await controller.refresh();
+      return sendJson(res, 200, { skills: controller.skills() }), true;
+    }
+    if (path === "/v1/automation/capabilities" && method === "GET") {
+      return sendJson(res, 200, controller.describe()), true;
+    }
+    if (path === "/v1/automation/policy" && method === "GET") {
+      return sendJson(res, 200, controller.policy()), true;
+    }
+    if (path === "/v1/automation/history" && method === "GET") {
+      const raw = Number(url.searchParams.get("limit") ?? 50);
+      const limit = Number.isFinite(raw) ? raw : 50;
+      return sendJson(res, 200, { items: controller.history(limit) }), true;
+    }
+    if (path === "/v1/automation/previews" && method === "GET") {
+      return sendJson(res, 200, { items: controller.previews() }), true;
+    }
+    if (path === "/v1/automation/run" && method === "POST") {
+      const body = await readJson(req, res);
+      if (!body) return true;
+      const result = await controller.run(body);
+      return sendJson(res, result.ok ? 200 : result.status === "awaiting_approval" ? 202 : 422, result), true;
+    }
+    if (path === "/v1/automation/approve" && method === "POST") {
+      const body = await readJson(req, res);
+      if (!body) return true;
+      const previewId = typeof body.previewId === "string" ? body.previewId : "";
+      if (!/^[A-Za-z0-9_-]{10,128}$/.test(previewId))
+        return deny(res, 400, "invalid_request", "previewId inválido."), true;
+      const result = await controller.approve(previewId);
+      if (!result.ok)
+        return sendJson(res, 422, { ok: false, error: result.code ?? "approval_failed", message: result.reason ?? "Aprovação recusada." }), true;
+      return sendJson(res, 200, result.result), true;
+    }
+    if (path === "/v1/automation/reject" && method === "POST") {
+      const body = await readJson(req, res);
+      if (!body) return true;
+      const previewId = typeof body.previewId === "string" ? body.previewId : "";
+      if (!/^[A-Za-z0-9_-]{10,128}$/.test(previewId))
+        return deny(res, 400, "invalid_request", "previewId inválido."), true;
+      return sendJson(res, 200, { ok: controller.reject(previewId) }), true;
+    }
+    const revoke = /^\/v1\/automation\/grants\/([^/]+)\/revoke$/.exec(path);
+    if (revoke && method === "POST") {
+      const grantId = decodeURIComponent(revoke[1] ?? "");
+      if (grantId.length > 128 || grantId.includes("..") || grantId.includes("/") || !/^[A-Za-z0-9_.:@-]+$/.test(grantId)) {
+        deny(res, 400, "invalid_request", "grantId inválido.");
+        return true;
+      }
+      if (!controller.revokeGrant) {
+        deny(res, 501, "not_implemented", "Revogação indisponível neste daemon.");
+        return true;
+      }
+      const result = controller.revokeGrant(grantId);
+      if (!result.ok) {
+        deny(res, 409, result.code ?? "revoke_failed", "Não foi possível revogar esta autorização.");
+        return true;
+      }
+      return sendJson(res, 200, { ok: true, grantId }), true;
+    }
+    return false;
+  }
+
+  /** C05: centro de controle e retrato do dispositivo. Nenhum segredo sai daqui. */
+  async function handleDesktopControl(
+    req: IncomingMessage,
+    res: ServerResponse,
+    path: string,
+  ): Promise<boolean> {
+    if (path === "/v1/desktop/status" && req.method === "GET") {
+      if (!options.desktopStatus) {
+        deny(res, 501, "not_implemented", "Estado do dispositivo indisponível.");
+        return true;
+      }
+      return sendJson(res, 200, options.desktopStatus()), true;
+    }
+    if (path === "/v1/executions" && req.method === "GET") {
+      if (!options.executionStatus) {
+        deny(res, 501, "not_implemented", "Centro de execuções indisponível.");
+        return true;
+      }
+      return sendJson(res, 200, options.executionStatus.snapshot()), true;
+    }
+    const cancel = /^\/v1\/executions\/([^/]+)\/cancel$/.exec(path);
+    if (cancel && req.method === "POST") {
+      if (!options.executionStatus) {
+        deny(res, 501, "not_implemented", "Centro de execuções indisponível.");
+        return true;
+      }
+      const correlationId = decodeURIComponent(cancel[1] ?? "");
+      if (!/^[A-Za-z0-9_.:-]{1,200}$/.test(correlationId)) {
+        deny(res, 400, "invalid_request", "Identificador de execução inválido.");
+        return true;
+      }
+      const accepted = options.executionStatus.cancel(correlationId);
+      // `accepted:false` NUNCA é apresentado como "cancelada": pode já ter terminado.
+      return sendJson(res, accepted ? 200 : 409, {
+        ok: accepted,
+        correlationId,
+        status: accepted ? "cancellation_requested" : "not_running",
+      }), true;
+    }
+    return false;
+  }
+
   async function handleMisc(
     req: IncomingMessage,
     res: ServerResponse,
@@ -333,6 +497,78 @@ export function startLocalApi(options: LocalApiOptions): Server {
       return true;
     }
     return false;
+  }
+
+  /** Centro de notificações: mesmas regras de autorização local das demais rotas /v1. */
+  async function handleNotifications(
+    req: IncomingMessage,
+    res: ServerResponse,
+    path: string,
+    url: URL,
+  ): Promise<boolean> {
+    const controller = options.notifications;
+    if (!controller) {
+      deny(res, 501, "not_implemented", "Central de notificações indisponível.");
+      return true;
+    }
+    const method = req.method ?? "GET";
+    if (path === "/v1/notifications" && method === "GET") {
+      const rawLimit = Number(url.searchParams.get("limit") ?? 50);
+      const rawOffset = Number(url.searchParams.get("offset") ?? 0);
+      sendJson(res, 200, controller.list({
+        limit: Number.isFinite(rawLimit) ? rawLimit : 50,
+        offset: Number.isFinite(rawOffset) ? rawOffset : 0,
+        unreadOnly: url.searchParams.get("unreadOnly") === "true",
+      }));
+      return true;
+    }
+    if (path === "/v1/notifications" && method === "DELETE") {
+      controller.clear();
+      sendJson(res, 200, { ok: true });
+      return true;
+    }
+    if (path === "/v1/notifications/unread-count" && method === "GET") {
+      sendJson(res, 200, { count: controller.unreadCount() });
+      return true;
+    }
+    if (path === "/v1/notifications/preferences" && method === "GET") {
+      sendJson(res, 200, controller.preferences());
+      return true;
+    }
+    if (path === "/v1/notifications/preferences" && method === "PATCH") {
+      const body = await readJson(req, res);
+      if (!body) return true;
+      const result = controller.patchPreferences(body);
+      if (!result.ok)
+        sendJson(res, 422, { message: "Preferências inválidas.", error: "invalid_preferences", statusCode: 422, errors: result.errors ?? [] });
+      else sendJson(res, 200, { ok: true, preferences: result.preferences });
+      return true;
+    }
+    // Consumível apenas uma vez: usado pelo Electron quando a janela abre com o app fechado.
+    if (path === "/v1/notifications/pending-route" && method === "GET") {
+      sendJson(res, 200, { route: controller.consumePendingRoute() ?? null });
+      return true;
+    }
+    const action = /^\/v1\/notifications\/([A-Za-z0-9_.:-]{1,128})\/(read|dismiss|open)$/.exec(path);
+    if (action && method === "POST") {
+      const [, id, verb] = action;
+      if (verb === "read") {
+        sendJson(res, 200, { ok: controller.markRead(id!) });
+        return true;
+      }
+      if (verb === "dismiss") {
+        sendJson(res, 200, { ok: controller.dismiss(id!) });
+        return true;
+      }
+      const body = await readJson(req, res);
+      if (!body) return true;
+      const token = typeof body.token === "string" ? body.token : id!;
+      const result = controller.open(token);
+      sendJson(res, result.ok ? 200 : 403, result);
+      return true;
+    }
+    deny(res, 404, "not_found", "Rota de notificação não encontrada.");
+    return true;
   }
 
   /** Authenticated backend proxy for the Electron renderer; the user JWT never enters Chromium. */
@@ -390,11 +626,13 @@ export function startLocalApi(options: LocalApiOptions): Server {
       const path = url.pathname;
 
       if (path === "/health" && req.method === "GET") {
-        return sendJson(res, 200, {
-          status: "ok",
+        const shuttingDown = options.isShuttingDown?.() ?? false;
+        return sendJson(res, shuttingDown ? 503 : 200, {
+          status: shuttingDown ? "shutting_down" : "ok",
           version: options.version,
           apiVersion: API_VERSION,
           session: { loggedIn: session.isLoggedIn() },
+          ...(shuttingDown && { shuttingDown: true }),
         });
       }
       /**
@@ -443,6 +681,9 @@ export function startLocalApi(options: LocalApiOptions): Server {
       if (path.startsWith("/v1/session/")) return handleSession(req, res, path);
       if (path === "/v1/channels" || path.startsWith("/v1/channels/"))
         return handleChannels(req, res, path);
+      if (path.startsWith("/v1/notifications")) return handleNotifications(req, res, path, url);
+      if (path.startsWith("/v1/automation/")) return handleAutomation(req, res, path, url);
+      if (await handleDesktopControl(req, res, path)) return;
       if (await handleMisc(req, res, path)) return;
       // Rota LEGADA (CLI antigo): agora exige o token local.
       if (path === "/cli-session" && req.method === "POST") {
@@ -472,7 +713,8 @@ export function startLocalApi(options: LocalApiOptions): Server {
           res,
           500,
           "internal_error",
-          error instanceof Error ? error.message : "erro interno",
+          // C06: erro 500 cru poderia devolver JID/token ao renderer via /v1/backend/*.
+          redact(error instanceof Error ? error.message : "erro interno"),
         );
       else res.end();
     });
@@ -536,6 +778,17 @@ export function startLocalApi(options: LocalApiOptions): Server {
   server.on("close", () => {
     for (const client of wss.clients) client.terminate();
     wss.close();
+  });
+
+  // P0-4: sem este handler, EADDRINUSE/EACCES viravam exceção não tratada ou, pior,
+  // uma janela Nova continuava achando que o daemon subiu. Falha explícita e código ≠ 0.
+  server.on("error", (error: NodeJS.ErrnoException) => {
+    const code = error.code ?? "UNKNOWN";
+    console.error(`[api local] falha ao escutar em ${host}:${options.port}: ${code} — ${error.message}`);
+    for (const client of wss.clients) client.terminate();
+    wss.close();
+    if (!process.env.HELENA_API_ERROR_NO_EXIT) process.exitCode = 1;
+    if (!server.listening) server.close();
   });
 
   server.listen(options.port, host, () => {

@@ -82,7 +82,17 @@ test("ciclo create → inspect → read → edit → render → download → rem
     assert.equal(caps.capabilities.length, 6);
     assert.equal(caps.capabilities.find((c: any) => c.format === "xlsx").operations.length > 0, true);
 
-    assert.equal((await call("document_workspace_remove", { documentId: id, workspaceId: "contratos" })).removed, true);
+    // D5: sem confirmação a remoção é recusada e o documento permanece íntegro.
+    const unconfirmed = await call("document_workspace_remove", { documentId: id, workspaceId: "contratos" });
+    assert.equal(unconfirmed.ok, false);
+    assert.equal(unconfirmed.code, "CONFIRMATION_REQUIRED");
+    assert.match((await call("document_workspace_read", { documentId: id, workspaceId: "contratos" })).text, /alterado/);
+
+    // `confirmed: "true"` (string) e `confirmed: 1` NÃO bastam — só o booleano literal.
+    assert.equal((await call("document_workspace_remove", { documentId: id, confirmed: "true" })).code, "CONFIRMATION_REQUIRED");
+    assert.equal((await call("document_workspace_remove", { documentId: id, confirmed: 1 })).code, "CONFIRMATION_REQUIRED");
+
+    assert.equal((await call("document_workspace_remove", { documentId: id, workspaceId: "contratos", confirmed: true })).removed, true);
     assert.equal((await call("document_workspace_read", { documentId: id, workspaceId: "contratos" })).ok, false);
 });
 

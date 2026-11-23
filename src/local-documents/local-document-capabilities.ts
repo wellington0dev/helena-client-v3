@@ -109,6 +109,12 @@ export async function dispatchDocumentCapability(
             }
             case "document_workspace_remove": {
                 if (typeof input.documentId !== "string") return documentError(new Error("`documentId` é obrigatório."));
+                // D5: remoção é destrutiva e irreversível — exige confirmação explícita
+                // injetada pela camada autenticada do backend. Um agente/tenant nunca
+                // pode removê-la só com o ID (contrato REST/Angular permanece igual).
+                if (input.confirmed !== true) {
+                    return { ok: false, error: "Remoção exige confirmação explícita.", code: "CONFIRMATION_REQUIRED" };
+                }
                 return ok({ removed: await documents.remove(input.documentId, workspaceId) });
             }
             case "document_workspace_capabilities": {

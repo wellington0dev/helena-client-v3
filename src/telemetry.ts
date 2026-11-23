@@ -71,6 +71,13 @@ export function redact(text: string): string {
         .replace(/[\w.+-]+@(s\.whatsapp\.net|g\.us|lid|c\.us|broadcast)\b/g, "<jid>")
         .replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, "<email>")
         .replace(/Bearer\s+[\w.~+/=-]+/gi, "Bearer <token>")
+        // C06: credencial de dispositivo e JWTs/nunca devem aparecer em erro, log ou diagnóstico.
+        .replace(/\bhdev1_[A-Za-z0-9_-]{12,}\b/g, "<credencial-de-dispositivo>")
+        // C06: tokens opacos de ação de notificação (n1_) e aprovação de automação (a1_)
+        // também são credenciais de uso único — nunca devem entrar em log/telemetria.
+        .replace(/\bn1_[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\b/g, "<token-de-acao>")
+        .replace(/\ba1_[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\b/g, "<token-de-aprovacao>")
+        .replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "<jwt>")
         .replace(/\b[a-f0-9]{32,}\b/gi, "<hex>")
         .replace(/\+?\d[\d ()-]{6,}\d/g, (match) => (match.replace(/\D/g, "").length >= 8 ? "<número>" : match));
 }
@@ -112,9 +119,18 @@ export function reportError(err: unknown, source?: string, token?: string): void
  * engolia o erro sem nunca chegar à telemetria (36 pontos no daemon até 2026-09-23). `what` é texto FIXO do código
  * (nunca interpolar JID/conteúdo de mensagem nele); o detalhe variável vem do próprio erro e passa por `redact`.
  */
+function safeDetail(err: unknown): string {
+    const raw = err instanceof Error
+        ? [err.name, err.message].filter(Boolean).join(": ")
+        : String(err);
+    return redact(raw).slice(0, 2000);
+}
+
 export function captureError(source: string, what: string, err?: unknown, level: TelemetryLevel = "error"): void {
-    if (err === undefined) console.error(`[${source}] ${what}`);
-    else console.error(`[${source}] ${what}:`, err);
-    const detail = err === undefined ? "" : `: ${err instanceof Error ? err.message : String(err)}`;
-    void reportTelemetry(level, `${what}${detail}`, { source, stack: err instanceof Error ? err.stack : undefined });
+    // O console é LOCAL, mas ainda assim nunca recebe o objeto cru: um erro de canal pode ecoar
+    // JID/telefone/token. `what` é texto fixo do código; o detalhe é redigido e limitado.
+    if (err === undefined) console.error(`[${source}] ${redact(what)}`);
+    else console.error(`[${source}] ${redact(what)}: ${safeDetail(err)}`);
+    const detail = err === undefined ? "" : `: ${safeDetail(err)}`;
+    void reportTelemetry(level, `${redact(what)}${detail}`, { source, stack: err instanceof Error ? err.stack : undefined });
 }

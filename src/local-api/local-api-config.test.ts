@@ -153,8 +153,22 @@ test("doctor: reporta backend, sessão, canais, permissões e bind — sem vazar
     assert.equal(by["permissões"], "warn");
     assert.equal(by["bind da API local"], "warn");
     assert.equal(r.ok, false);
+    // C06: caminho de segredo nunca atravessa o diagnóstico.
+    const permissao = r.checks.find((c) => c.name === "permissões")!;
+    assert.equal(permissao.detail.includes(loose), false);
+    assert.equal(permissao.detail.includes(fakeHome), false);
     const down = await runDoctor({ backendUrl: "http://x", session, hub, fetchImpl: (async () => { throw new Error("recusou"); }) as typeof fetch, secretPaths: [], listenHost: "127.0.0.1", version: "t" });
     assert.equal(down.checks[0].status, "fail");
+    // C06: erro de fetch com credencial/identificador é redigido antes de virar check.
+    const leaking = await runDoctor({
+        backendUrl: "http://x", session, hub,
+        fetchImpl: (async () => { throw new Error("Bearer abcdef1234567890 para owner@example.com"); }) as typeof fetch,
+        secretPaths: [], listenHost: "127.0.0.1", version: "t",
+    });
+    const detail = leaking.checks[0].detail;
+    assert.equal(detail.includes("abcdef1234567890"), false);
+    assert.equal(detail.includes("owner@example.com"), false);
+    assert.ok(detail.includes("Bearer <token>") && detail.includes("<email>"));
 });
 
 // ---------------- rotas /v1/config, /v1/channels, /v1/machine, /v1/doctor, rotação ----------------

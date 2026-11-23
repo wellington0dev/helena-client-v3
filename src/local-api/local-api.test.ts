@@ -178,6 +178,24 @@ test("token local: criado 0600, estável entre chamadas, rotacionável; compara�
     fs.writeFileSync(file, LOCAL, { mode: 0o600 }); // restaura p/ os demais testes
 });
 
+/** Ticket fictício com o claim que o upstream exige — nunca um JWT de sessão real. */
+function fakeWsTicket(): string {
+    const payload = Buffer.from(JSON.stringify({ sub: "u1", purpose: "ws", exp: Math.floor(Date.now() / 1000) + 60 })).toString("base64url");
+    return `header.${payload}.ass`;
+}
+
+test("upstream de progresso recusa JWT de sessão sem purpose ws", async () => {
+    const h = createEventHub();
+    const sessionJwt = `header.${Buffer.from(JSON.stringify({ sub: "u1", exp: Math.floor(Date.now() / 1000) + 3600 })).toString("base64url")}.ass`;
+    let connections = 0;
+    backendWss.on("connection", () => { connections++; });
+    const up = startProgressUpstream({ backendUrl, hub: h, getTicket: () => sessionJwt, minDelayMs: 20, maxDelayMs: 40 });
+    await sleep(120);
+    up.stop();
+    assert.equal(connections, 0, "credencial sem purpose ws nunca abre handshake");
+    assert.equal(h.snapshot().backend, "unauth");
+});
+
 test("upstream de progresso: uma conexão ao backend repassa eventos ao hub e reconecta com backoff", async () => {
     const h2 = createEventHub();
     const got: any[] = [];
@@ -189,7 +207,7 @@ test("upstream de progresso: uma conexão ao backend repassa eventos ao hub e re
         ws.send(JSON.stringify({ type: "job_done", jobId: "j9" }));
         if (connections === 1) setTimeout(() => ws.close(), 60); // derruba a 1ª conexão
     });
-    const up = startProgressUpstream({ backendUrl, hub: h2, getToken: () => "dev-token", minDelayMs: 30, maxDelayMs: 100 });
+    const up = startProgressUpstream({ backendUrl, hub: h2, getTicket: fakeWsTicket, minDelayMs: 30, maxDelayMs: 100 });
     await sleep(600);
     up.stop();
     assert.ok(connections >= 2, `reconectou (conexões: ${connections})`);

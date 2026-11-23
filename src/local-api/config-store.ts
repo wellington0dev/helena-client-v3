@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { DEFAULT_AUTOMATION_POLICY, isValidAutomationPolicy, type AutomationPolicySettings } from "../automation/automation-policy.ts";
 import { configDir } from "./paths.ts";
 
 /**
@@ -16,6 +17,8 @@ export interface FileConfig {
     backgroundShellTimeoutMinutes?: number;
     mediaMaxMb?: number;
     telegramBotToken?: string;
+    /** C04: política efetiva de automação, definida SOMENTE pelo proprietário desta máquina. */
+    automationPolicy?: AutomationPolicySettings;
 }
 
 export interface WhatsappFileAccessSettings {
@@ -62,6 +65,7 @@ const validators: Record<Key, (v: unknown) => string | undefined> = {
     backgroundShellTimeoutMinutes: (v) => (typeof v === "number" && Number.isFinite(v) && v >= 1 && v <= 720 ? undefined : "número entre 1 e 720"),
     mediaMaxMb: (v) => (typeof v === "number" && Number.isFinite(v) && v >= 1 && v <= 200 ? undefined : "número entre 1 e 200"),
     telegramBotToken: (v) => (typeof v === "string" && /^\d+:[A-Za-z0-9_-]{20,}$/.test(v) ? undefined : "formato de token de bot do Telegram inválido"),
+    automationPolicy: (v) => (isValidAutomationPolicy(v) ? undefined : "política de automação inválida (grants, comandos e apps nomeados)"),
 };
 
 export function configFilePath(): string {

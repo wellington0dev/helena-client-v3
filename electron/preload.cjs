@@ -9,4 +9,11 @@ contextBridge.exposeInMainWorld("helena", {
     ipcRenderer.on("helena:event", listener);
     return () => ipcRenderer.removeListener("helena:event", listener);
   },
+  // C03: abrir a Helena por uma ação do notificador do SO (inclusive com a janela fechada).
+  // A rota já passou pela allowlist no daemon e novamente no processo principal.
+  onNavigate: (callback) => {
+    const listener = (_event, route) => callback(route);
+    ipcRenderer.on("helena:navigate", listener);
+    return () => ipcRenderer.removeListener("helena:navigate", listener);
+  },
 });
