@@ -28,6 +28,7 @@ import {
 } from "./local-documents/local-document-capabilities.ts";
 import { AUTOMATION_CAPABILITY } from "./automation/automation-contracts.ts";
 import type { AutomationRuntime } from "./automation/automation-runtime.ts";
+import { sendWhatsappStatus } from "./channels/whatsapp.ts";
 
 /**
  * Protocolo de `/ws/agent` no backend — mesmo wire format de
@@ -132,7 +133,7 @@ const TIMEOUT_MS = 30_000;
  * do plano de agentes de dev — leitura/escrita estruturada, nunca via heredoc de shell. `delete_file`
  * é só pra `undo_last_write` desfazer um write que CRIOU um arquivo — nunca uma tool exposta ao modelo.
  */
-const CAPABILITIES = ["shell", "list_files", "read_file", "search_files", "write_file", "delete_file", "grep_files", "glob_files", "preview_diff", "inspect_files", "download_file", "send_whatsapp_file", "manage_whatsapp_files", "manage_whatsapp_file_access", "mcp_list_tools", "mcp_call_tool", "mcp_discover", "path_policy_v1", ...DOCUMENT_WORKSPACE_CAPABILITIES];
+const CAPABILITIES = ["shell", "list_files", "read_file", "search_files", "write_file", "delete_file", "grep_files", "glob_files", "preview_diff", "inspect_files", "download_file", "send_whatsapp_file", "send_whatsapp_status", "manage_whatsapp_files", "manage_whatsapp_file_access", "mcp_list_tools", "mcp_call_tool", "mcp_discover", "path_policy_v1", ...DOCUMENT_WORKSPACE_CAPABILITIES];
 
 function dispatchCapability(capability: string, payload: unknown): unknown | Promise<unknown> {
     if ((DOCUMENT_WORKSPACE_CAPABILITIES as readonly string[]).includes(capability)) {
@@ -172,6 +173,27 @@ function dispatchCapability(capability: string, payload: unknown): unknown | Pro
                 ? { allowedDirs: [], deniedPaths: config.deniedPaths, allowAllDirs: true }
                 : { allowedDirs: access.allowedDirs, deniedPaths: config.deniedPaths };
             return downloadFile(path, policy);
+        }
+        case "send_whatsapp_status": {
+            if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+                return { published: false, error: "Payload de Status inválido." };
+            }
+            const input = payload as { text?: unknown; media?: unknown };
+            if (typeof input.text !== "string") return { published: false, error: "O Status precisa conter texto." };
+            if (input.media === undefined) return sendWhatsappStatus({ text: input.text });
+            if (!input.media || typeof input.media !== "object" || Array.isArray(input.media)) {
+                return { published: false, error: "Mídia de Status inválida." };
+            }
+            const media = input.media as { kind?: unknown; mimeType?: unknown; base64?: unknown };
+            if ((media.kind !== "image" && media.kind !== "video")
+                || typeof media.mimeType !== "string"
+                || typeof media.base64 !== "string") {
+                return { published: false, error: "Mídia de Status incompleta." };
+            }
+            return sendWhatsappStatus({
+                text: input.text,
+                media: { kind: media.kind, mimeType: media.mimeType, base64: media.base64 },
+            });
         }
         case "manage_whatsapp_files": {
             const input = payload as {

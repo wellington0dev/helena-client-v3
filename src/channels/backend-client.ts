@@ -43,6 +43,10 @@ export interface InboundStickerPayload {
     telegramFileId?: string;
 }
 
+export type InboundQuotedMediaPayload =
+    | { kind: "image" | "audio"; mimeType: string; base64: string }
+    | { kind: "document"; mimeType: string; filename: string; base64: string };
+
 export interface InboundMessagePayload {
     channel: "whatsapp" | "telegram";
     contactId: string;
@@ -53,6 +57,9 @@ export interface InboundMessagePayload {
     audio?: InboundAudioPayload;
     document?: InboundDocumentPayload;
     sticker?: InboundStickerPayload;
+    /** Texto e mídia acessíveis da mensagem respondida; o backend trata ambos como conteúdo não confiável. */
+    quotedContext?: string;
+    quotedMedia?: InboundQuotedMediaPayload;
 }
 
 export interface InboundMessageResult {
@@ -88,6 +95,8 @@ export interface GroupInboundMessagePayload {
     text: string;
     mentioned: boolean;
     document?: InboundDocumentPayload;
+    quotedContext?: string;
+    quotedMedia?: InboundQuotedMediaPayload;
 }
 
 /** `mentioned` já resolvido pelo chamador (client/) — ver channels/whatsapp.ts/telegram.ts, únicos lugares com acesso às estruturas específicas de canal pra detectar menção/reply. */

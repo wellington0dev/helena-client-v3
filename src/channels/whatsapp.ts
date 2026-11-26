@@ -9,6 +9,8 @@ import { sendGroupInboundMessage, sendInboundMessage } from "./backend-client.ts
 import { exceedsMediaLimit, mediaTooLargeMessage } from "./media-limit.ts";
 import { toWhatsappText } from "./markdown-format.ts";
 import { captureError } from "../telemetry.ts";
+import { quotedTextOf } from "./whatsapp-reply-context.ts";
+import { loadStatusRecipients, publishWhatsappStatus, saveStatusRecipient, type WhatsappStatusContent } from "./whatsapp-status.ts";
 
 const DOCUMENT_MAX_BYTES = 10 * 1024 * 1024;
 const DOCUMENT_MIME_BY_EXTENSION: Record<string, string> = {
@@ -112,6 +114,7 @@ function loadLidPins(): Record<string, string> {
 }
 
 let lidPins: Record<string, string> = loadLidPins();
+let statusRecipients = loadStatusRecipients(config.whatsappAuthDir);
 
 /**
  * Decide o `contactId` a partir do `remoteJid`/`senderPn` e do que já se
@@ -188,6 +191,12 @@ export async function sendWhatsappSticker(jid: string, base64: string): Promise<
     await currentSock.sendMessage(jid, { sticker: Buffer.from(base64, "base64") });
 }
 
+/** Publica somente para contatos diretos que já iniciaram uma conversa com esta conta. */
+export async function sendWhatsappStatus(content: WhatsappStatusContent): Promise<{ published: true; recipientCount: number } | { published: false; error: string }> {
+    if (!currentSock) return { published: false, error: "WhatsApp não está conectado." };
+    return publishWhatsappStatus(currentSock, [...statusRecipients], content);
+}
+
 const IGNORED_MESSAGE_TYPES = new Set([
     "messageContextInfo",
     "protocolMessage",
@@ -236,9 +245,70 @@ async function downloadMedia(msg: WAMessage, sock: WASocket): Promise<Buffer> {
     return downloadMediaMessage(msg, "buffer", {}, { logger, reuploadRequest: sock.updateMediaMessage });
 }
 
+async function downloadQuotedMedia(msg: WAMessage, sock: WASocket): Promise<
+    | { kind: "image" | "audio"; mimeType: string; base64: string }
+    | { kind: "document"; mimeType: string; filename: string; base64: string }
+    | undefined
+> {
+    const content = normalizedInboundContent(msg);
+    const contextInfo = content?.extendedTextMessage?.contextInfo
+        ?? content?.imageMessage?.contextInfo
+        ?? content?.videoMessage?.contextInfo
+        ?? content?.documentMessage?.contextInfo
+        ?? content?.audioMessage?.contextInfo
+        ?? content?.stickerMessage?.contextInfo;
+    const quoted = normalizeMessageContent(contextInfo?.quotedMessage) ?? contextInfo?.quotedMessage;
+    const stanzaId = contextInfo?.stanzaId;
+    if (!quoted || !stanzaId || !msg.key.remoteJid) return undefined;
+
+    const image = quoted.imageMessage ?? quoted.stickerMessage;
+    const audio = quoted.audioMessage;
+    const document = quoted.documentMessage;
+    if (document && !supportedDocumentMime(document.fileName ?? "", document.mimetype)) return undefined;
+    const fileLength = toNumber(image?.fileLength ?? audio?.fileLength ?? document?.fileLength);
+    if (fileLength !== undefined && exceedsMediaLimit(fileLength)) return undefined;
+    if (document && (toNumber(document.fileLength) ?? 0) > DOCUMENT_MAX_BYTES) return undefined;
+    if (!image && !audio && !document) return undefined;
+
+    const quotedMessage = {
+        key: {
+            remoteJid: msg.key.remoteJid,
+            id: stanzaId,
+            ...(contextInfo.participant ? { participant: contextInfo.participant } : {}),
+            fromMe: false,
+        },
+        message: quoted,
+    } as WAMessage;
+    let bytes: Buffer;
+    try {
+        bytes = await downloadMedia(quotedMessage, sock);
+    } catch (error) {
+        captureError("whatsapp", "mídia citada indisponível para download", error, "warn");
+        return undefined;
+    }
+    if ((image || audio) && exceedsMediaLimit(bytes.length)) return undefined;
+    if (document && bytes.length > DOCUMENT_MAX_BYTES) return undefined;
+    const base64 = bytes.toString("base64");
+    if (image) return { kind: "image", mimeType: image.mimetype || "image/jpeg", base64 };
+    if (audio) return { kind: "audio", mimeType: audio.mimetype || "audio/ogg", base64 };
+    const mimeType = supportedDocumentMime(document?.fileName ?? "", document?.mimetype);
+    if (!document || !mimeType) return undefined;
+    return { kind: "document", mimeType, filename: document.fileName || "documento", base64 };
+}
+
 async function handleMessage(msg: WAMessage, sock: WASocket): Promise<void> {
     const remoteJid = msg.key.remoteJid;
     if (!remoteJid || msg.key.fromMe) return;
+    if (!isJidGroup(remoteJid)) {
+        const contactJid = resolvePhoneContactId(remoteJid, msg.key.senderPn);
+        try {
+            if (saveStatusRecipient(config.whatsappAuthDir, statusRecipients, contactJid)) {
+                statusRecipients = loadStatusRecipients(config.whatsappAuthDir);
+            }
+        } catch (error) {
+            captureError("whatsapp", "falha ao registrar contato elegível para Status", error, "warn");
+        }
+    }
 
     const content = normalizedInboundContent(msg);
     const text = textOf(msg);
@@ -296,6 +366,8 @@ async function handleMessage(msg: WAMessage, sock: WASocket): Promise<void> {
                   base64: (await downloadMedia(msg, sock)).toString("base64"),
               }
             : undefined;
+        const quotedContext = quotedTextOf(msg);
+        const quotedMedia = await downloadQuotedMedia(msg, sock);
 
         const result = await sendInboundMessage({
             channel: "whatsapp",
@@ -306,6 +378,8 @@ async function handleMessage(msg: WAMessage, sock: WASocket): Promise<void> {
             audio,
             document,
             sticker,
+            quotedContext,
+            quotedMedia,
         });
         if ("blocked" in result) {
             await sendWhatsappMessage(remoteJid, "Recebi sua mensagem, mas este chat atingiu o limite temporário de mensagens. Tente novamente mais tarde.");
@@ -387,6 +461,8 @@ async function handleGroupMessage(msg: WAMessage, sock: WASocket): Promise<void>
                   base64: (await downloadMedia(msg, sock)).toString("base64"),
               }
             : undefined;
+        const quotedContext = quotedTextOf(msg);
+        const quotedMedia = await downloadQuotedMedia(msg, sock);
         const result = await sendGroupInboundMessage({
             channel: "whatsapp",
             groupId: remoteJid,
@@ -395,6 +471,8 @@ async function handleGroupMessage(msg: WAMessage, sock: WASocket): Promise<void>
             text,
             mentioned,
             document,
+            quotedContext,
+            quotedMedia,
         });
         if ("noReply" in result) return;
         if ("blocked" in result) {
@@ -461,6 +539,22 @@ async function connect(): Promise<void> {
                 handleMessage(msg, sock).catch((error) => captureError("whatsapp", "erro processando mensagem", error));
             }
         }
+    });
+
+    // Usa mensagens diretas efetivamente sincronizadas pelo Baileys para recuperar
+    // contatos que já haviam escrito antes desta versão, sem inferir da agenda.
+    sock.ev.on("messaging-history.set", ({ messages }) => {
+        let changed = false;
+        for (const msg of messages) {
+            const jid = msg.key.remoteJid;
+            if (!jid || msg.key.fromMe || isJidGroup(jid)) continue;
+            try {
+                changed = saveStatusRecipient(config.whatsappAuthDir, statusRecipients, resolvePhoneContactId(jid, msg.key.senderPn)) || changed;
+            } catch (error) {
+                captureError("whatsapp", "falha ao registrar histórico de contatos elegíveis para Status", error, "warn");
+            }
+        }
+        if (changed) statusRecipients = loadStatusRecipients(config.whatsappAuthDir);
     });
 }
 
