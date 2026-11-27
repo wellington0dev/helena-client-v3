@@ -54,7 +54,10 @@ async function startBackend() {
   }
   let packagedConfig = {};
   try { packagedConfig = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "dist-desktop", "runtime-config.json"), "utf8")); } catch { /* desenvolvimento ou instalação antiga */ }
-  const centralUrl = packagedConfig.centralUrl || "http://localhost:4510";
+  const centralUrl = packagedConfig.centralUrl || "";
+  if (!centralUrl) {
+    throw new Error("A URL pública da Helena não está configurada para esta instalação.");
+  }
   await import(path.join(__dirname, "..", "dist-desktop", "daemon.mjs"));
   ownsDaemon = true;
   const deadline = Date.now() + 15_000;

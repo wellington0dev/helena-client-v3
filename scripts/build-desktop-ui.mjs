@@ -11,7 +11,11 @@ if (!fs.existsSync(path.join(webRoot, 'angular.json'))) {
   throw new Error(`Repositório helena-web-v3 não encontrado em ${webRoot}. Defina HELENA_WEB_DIR para o checkout do frontend.`);
 }
 
-const result = spawnSync(npm, ['run', 'build', '--', '--base-href', './'], {
+const buildArgs = ['run', 'build', '--', '--base-href', './'];
+if (process.env.HELENA_WEB_BUILD_CONFIGURATION) {
+  buildArgs.push('--configuration', process.env.HELENA_WEB_BUILD_CONFIGURATION);
+}
+const result = spawnSync(npm, buildArgs, {
   cwd: webRoot,
   stdio: 'inherit',
   env: process.env,
@@ -19,7 +23,7 @@ const result = spawnSync(npm, ['run', 'build', '--', '--base-href', './'], {
 });
 if (result.status !== 0) process.exit(result.status ?? 1);
 
-const source = path.join(webRoot, 'www');
+const source = path.join(webRoot, process.env.HELENA_WEB_OUTPUT_PATH || 'www');
 const destination = path.join(clientRoot, 'desktop-ui', 'dist');
 fs.rmSync(destination, { recursive: true, force: true });
 fs.mkdirSync(path.dirname(destination), { recursive: true });

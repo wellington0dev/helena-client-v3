@@ -21,6 +21,13 @@ await build({
   format: 'esm',
   target: 'node24',
   packages: 'external',
+  define: process.env.HELENA_CENTRAL_URL
+    ? {
+        'process.env.HELENA_CENTRAL_URL': JSON.stringify(
+          process.env.HELENA_CENTRAL_URL,
+        ),
+      }
+    : {},
   outfile: path.join(root, 'dist-desktop/daemon.mjs'),
   absWorkingDir: root,
 });

@@ -17,7 +17,7 @@ export const config = {
     localPort: Number(process.env.CLIENT_LOCAL_PORT || process.env.CLIENT_PANEL_PORT || 4100),
     /** Interface da API local. Padrão loopback; qualquer outro valor (ex.: IP da VPN) é opt-in e continua exigindo o token local. */
     localBind: process.env.CLIENT_LOCAL_BIND || "127.0.0.1",
-    backendUrl: backendConfig.url,
+    backendUrl: process.env.HELENA_CENTRAL_URL || backendConfig.url,
     whatsappAuthDir: process.env.WHATSAPP_AUTH_DIR || "./.whatsapp-auth",
     /** Pins lid→telefone aprendidos via `msg.key.senderPn` (ver channels/whatsapp.ts) — persistido em disco porque o Baileys pode nunca reenviar senderPn de novo pra alguns contatos depois da 1ª vez. */
     whatsappLidPinsFile: process.env.WHATSAPP_LID_PINS_FILE || "./.whatsapp-lid-pins.json",
