@@ -149,6 +149,17 @@ const RECONNECT_DELAY_MS = 5_000;
 const TIMEOUT_MS = 30_000;
 
 /**
+ * O backend manda `ping` a cada 10s e remove a máquina de `connected` após 20s
+ * sem `pong`. O evento `close` só chega se o FIN atravessar a rede: num socket
+ * meio-aberto (NAT, Wi-Fi dormindo, troca de rota, proxy) ele nunca chega, e o
+ * client ficaria "conectado" pra sempre enquanto o backend já o considera
+ * offline. Sem NENHUM frame do servidor por este intervalo, encerra o socket na
+ * marra para o handler de `close` reconectar.
+ */
+const SERVER_SILENCE_TIMEOUT_MS = 45_000;
+const WATCHDOG_INTERVAL_MS = 5_000;
+
+/**
  * `shell`/`exec-background` são do backend-v2 desde o início; `list_files`/`read_file`/... são a Fase 0
  * do plano de agentes de dev — leitura/escrita estruturada, nunca via heredoc de shell. `delete_file`
  * é só pra `undo_last_write` desfazer um write que CRIOU um arquivo — nunca uma tool exposta ao modelo.
@@ -454,6 +465,7 @@ export function startMachineAgent(
     let stopped = false;
     let socket: WebSocket | undefined;
     let reconnectTimer: NodeJS.Timeout | undefined;
+    let socketWatchdog: NodeJS.Timeout | undefined;
 
     function emitTracked(target: WebSocket, message: AgentClientMessage, correlationId: string): void {
         const payload = message as unknown as Record<string, unknown>;
@@ -480,6 +492,10 @@ export function startMachineAgent(
     stopCurrent = () => {
         stopped = true;
         clearTimeout(reconnectTimer);
+        if (socketWatchdog) {
+            clearInterval(socketWatchdog);
+            socketWatchdog = undefined;
+        }
         registry.cancelAll();
         socket?.close();
         currentSocket = undefined;
@@ -554,6 +570,12 @@ export function startMachineAgent(
         const ws = new WebSocket(wsUrl, paired ? { headers: { Authorization: `Bearer ${paired.credential}` } } : undefined);
         socket = ws;
         currentSocket = ws;
+        if (socketWatchdog) {
+            clearInterval(socketWatchdog);
+            socketWatchdog = undefined;
+        }
+        let lastServerFrameAt = Date.now();
+        let watchdog: NodeJS.Timeout | undefined;
 
         ws.addEventListener("open", () => {
             const capabilities = [
@@ -583,9 +605,23 @@ export function startMachineAgent(
                     return false;
                 }
             });
+            lastServerFrameAt = Date.now();
+            watchdog = setInterval(() => {
+                if (ws.readyState !== ws.OPEN) return;
+                const silence = Date.now() - lastServerFrameAt;
+                if (silence <= SERVER_SILENCE_TIMEOUT_MS) return;
+                // Socket meio-aberto: o backend já fechou/removeu a máquina, mas o FIN
+                // nunca chegou. `terminate()` força o evento `close` e a reconexão.
+                console.warn(`[machine-agent] ${Math.round(silence / 1000)}s sem frame do backend; encerrando socket para reconectar.`);
+                void reportTelemetry("warn", `machine-agent: ${Math.round(silence / 1000)}s sem frame do backend — socket meio-aberto, forçando reconexão.`, { source: "machine-agent" });
+                ws.terminate();
+            }, WATCHDOG_INTERVAL_MS);
+            watchdog.unref?.();
+            socketWatchdog = watchdog;
         });
 
         ws.addEventListener("message", (event) => {
+            lastServerFrameAt = Date.now();
             let message: AgentServerEvent;
             try {
                 message = JSON.parse(String(event.data));
@@ -627,7 +663,12 @@ export function startMachineAgent(
             }
         });
 
-        ws.addEventListener("close", () => {
+        ws.addEventListener("close", (event) => {
+            if (watchdog) {
+                clearInterval(watchdog);
+                if (socketWatchdog === watchdog) socketWatchdog = undefined;
+                watchdog = undefined;
+            }
             if (currentSocket === ws) currentSocket = undefined;
             // Desconexão invalida as operações em voo no gateway; matar os processos locais evita
             // órfãos e efeitos colaterais de uma execução que ninguém mais pode confirmar.
@@ -636,6 +677,7 @@ export function startMachineAgent(
                 void reportTelemetry("info", `machine-agent: ${cancelled.length} execução(ões) abortada(s) na desconexão.`, { source: "machine-agent" });
             }
             if (stopped) return;
+            console.warn(`[machine-agent] conexão encerrada (código ${event.code}${event.reason ? `: ${event.reason}` : ""}); reconectando em ${RECONNECT_DELAY_MS / 1000}s.`);
             updateMachineAgent({ status: "connecting", machineName });
             reconnectTimer = setTimeout(() => { void connect(); }, RECONNECT_DELAY_MS);
         });

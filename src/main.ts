@@ -70,6 +70,9 @@ onStateChange((state) => hub.setState("channels", { ...state }));
 let session: ReturnType<typeof createSessionManager>;
 let clientRuntimeActive = false;
 let pairingAbort: AbortController | undefined;
+/** A solicitação de pareamento expira no servidor (10 min); sem retry a máquina só tentaria de novo no próximo boot/login. */
+const PAIRING_RETRY_MS = 5 * 60_000;
+let pairingRetryTimer: NodeJS.Timeout | undefined;
 let shuttingDown = false;
 let progressUpstream: ReturnType<typeof startProgressUpstream> | undefined;
 /** C05: carimbo de boot do daemon — usado no retrato sanitizado, nunca inferido. */
@@ -181,20 +184,35 @@ function startMachineConnection(): void {
 }
 function beginDevicePairing(): Promise<void> {
     if (!session?.isLoggedIn() || !session.hasRefreshSession()) return Promise.resolve();
+    if (pairingRetryTimer) {
+        clearTimeout(pairingRetryTimer);
+        pairingRetryTimer = undefined;
+    }
     if (pairingAbort && !pairingAbort.signal.aborted) return Promise.resolve();
     const controller = new AbortController();
     pairingAbort = controller;
+    let paired = false;
     return pairDeviceAfterLogin({
         fetch: (path, init) => session.authedFetch(path, init),
         signal: controller.signal,
     }).then((result) => {
-        if (result === "paired" && !controller.signal.aborted && session.isLoggedIn()) startMachineConnection();
+        if (result === "paired" && !controller.signal.aborted && session.isLoggedIn()) {
+            paired = true;
+            startMachineConnection();
+        }
     }).catch(() => {
         if (!controller.signal.aborted) {
             console.warn("[device-pairing] Pareamento visual pendente; o Client seguirá sem skills remotas até autorização.");
         }
     }).finally(() => {
         if (pairingAbort === controller) pairingAbort = undefined;
+        // Enquanto não há pareamento durável, a conexão usa o ticket de 60 s e a máquina
+        // precisa de autorização no navegador. A janela expira; reagenda para não exigir
+        // um novo boot/login.
+        if (!paired && !controller.signal.aborted && session.isLoggedIn()) {
+            pairingRetryTimer = setTimeout(() => { void beginDevicePairing(); }, PAIRING_RETRY_MS);
+            pairingRetryTimer.unref?.();
+        }
     });
 }
 function startClientRuntime(): void {
@@ -207,6 +225,10 @@ function startClientRuntime(): void {
 function stopClientRuntime(options: { stopChannels?: boolean; clearNotifications?: boolean; accountId?: string } = {}): void {
     pairingAbort?.abort();
     pairingAbort = undefined;
+    if (pairingRetryTimer) {
+        clearTimeout(pairingRetryTimer);
+        pairingRetryTimer = undefined;
+    }
     clientRuntimeActive = false;
     // Isolamento por conta: o histórico da conta anterior não sobrevive ao logout.
     // No shutdown comum o histórico permanece em disco para recuperação após reinício.
