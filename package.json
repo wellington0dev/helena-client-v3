@@ -10,6 +10,9 @@
   "scripts": {
     "start": "node scripts/build-desktop-daemon.mjs && concurrently -k \"npm --prefix ../helena-web-v3 start -- --host 127.0.0.1 --port 4200\" \"wait-on http://127.0.0.1:4200 && electron electron/main.cjs --dev\"",
     "build": "node scripts/build-desktop-daemon.mjs && node scripts/build-desktop-ui.mjs && electron-builder",
+    "build:installer": "node scripts/build-installer.mjs",
+    "build:linux:testing": "node scripts/build-installer.mjs --platform linux --testing",
+    "build:windows:testing": "node scripts/build-installer.mjs --platform windows --testing",
     "test": "node scripts/build-desktop-ui.mjs && node --test \"src/**/*.test.ts\"",
     "typecheck": "tsc --noEmit"
   },
