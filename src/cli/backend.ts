@@ -138,6 +138,7 @@ export interface CurrentUser {
     displayName?: string;
     role: UserRole;
     telemetryConsent: boolean;
+    usageTelemetryConsent: boolean;
     autoApproveShell: boolean;
     allowProactiveMessages: boolean;
     whatsappOwnerNumber?: string;
@@ -151,6 +152,10 @@ export function getMe(baseUrl: string, token: string): Promise<CurrentUser> {
 
 export function setTelemetryConsent(baseUrl: string, token: string, consent: boolean): Promise<{ telemetryConsent: boolean }> {
     return authed(baseUrl, token, "PATCH", "/auth/me/telemetry-consent", { consent });
+}
+
+export function setUsageTelemetryConsent(baseUrl: string, token: string, consent: boolean): Promise<{ usageTelemetryConsent: boolean }> {
+    return authed(baseUrl, token, "PATCH", "/telemetry/usage-consent", { consent });
 }
 
 export function setAutoApproveShell(baseUrl: string, token: string, enabled: boolean): Promise<{ autoApproveShell: boolean }> {

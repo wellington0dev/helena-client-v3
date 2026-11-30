@@ -1,6 +1,6 @@
 import React from "react";
 import { Text } from "ink";
-import { getMe, setAutoApproveShell, setProactiveMessages, setTelemetryConsent, UnauthorizedError, type CurrentUser } from "../backend.ts";
+import { getMe, setAutoApproveShell, setProactiveMessages, setTelemetryConsent, setUsageTelemetryConsent, UnauthorizedError, type CurrentUser } from "../backend.ts";
 import { Checkbox } from "./checkbox.ts";
 import { ListModal } from "./list-modal.ts";
 import type { SettingItem } from "./settings-model.ts";
@@ -30,6 +30,7 @@ export function buildSettingItems(me: CurrentUser | undefined, sidebarOn: boolea
         { id: "auto-shell", section: "Segurança", label: "Sempre permitir comandos shell", kind: "toggle", value: me?.autoApproveShell, description: "Liga: a Helena roda qualquer comando sem pedir confirmação. Desliga: ela pergunta antes de comandos que não são claramente seguros." },
         { id: "permissions", section: "Segurança", label: "Comandos sempre permitidos", kind: "link", description: 'Ver e revogar os comandos que você marcou como "sempre permitir".' },
         { id: "telemetry", section: "Privacidade", label: "Telemetria (erros/desempenho)", kind: "toggle", value: me?.telemetryConsent, description: "Envia erros e dados de desempenho para ajudar a melhorar a Helena. Não envia o conteúdo das conversas." },
+        { id: "usage-telemetry", section: "Privacidade", label: "Métricas de uso", kind: "toggle", value: me?.usageTelemetryConsent, description: "Compartilha contagens de início, conclusão, cancelamento e interrupções, além de recursos agregados. Nunca inclui conversas ou respostas da Helena." },
         { id: "proactive", section: "Privacidade", label: "Mensagens por iniciativa própria", kind: "toggle", value: me?.allowProactiveMessages, description: "Permite que a Helena te avise sem você ter perguntado (lembretes, fim de tarefas, resultados)." },
         { id: "tokens", section: "Conta", label: "Tokens de API", kind: "link", description: "Tokens usados pelo helena agent (execução remota). Criar e revogar." },
         { id: "usage", section: "Conta", label: "Uso", kind: "link", description: "Chamadas de chat por canal e nos últimos 7 dias." },
@@ -95,6 +96,7 @@ export function SettingsModal(props: SettingsModalProps): React.ReactElement {
         if (item.id === "sidebar") onSidebarChange(!item.value);
         else if (item.id === "auto-shell") void toggleAccount(item.id, item.value, (v) => setAutoApproveShell(backendUrl, token, v), "autoApproveShell");
         else if (item.id === "telemetry") void toggleAccount(item.id, item.value, (v) => setTelemetryConsent(backendUrl, token, v), "telemetryConsent");
+        else if (item.id === "usage-telemetry") void toggleAccount(item.id, item.value, (v) => setUsageTelemetryConsent(backendUrl, token, v), "usageTelemetryConsent");
         else if (item.id === "proactive") void toggleAccount(item.id, item.value, (v) => setProactiveMessages(backendUrl, token, v), "allowProactiveMessages");
     }
 

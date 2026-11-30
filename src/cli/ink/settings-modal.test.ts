@@ -25,7 +25,7 @@ test("buildSettingItems: toggles da conta refletem o usuário; sem usuário (car
 test("buildSettingItems: todo link aponta para um destino que o app sabe abrir; todo toggle tem id conhecido", () => {
     for (const item of buildSettingItems(me, true)) {
         if (item.kind === "link") assert.ok(TARGETS.includes(item.id as SettingsTarget), `link "${item.id}" sem destino`);
-        else assert.ok(["sidebar", "auto-shell", "telemetry", "proactive"].includes(item.id), `toggle "${item.id}" sem ação`);
+        else assert.ok(["sidebar", "auto-shell", "telemetry", "usage-telemetry", "proactive"].includes(item.id), `toggle "${item.id}" sem ação`);
         assert.ok(item.description.length > 0, `${item.id} sem descrição`);
     }
 });

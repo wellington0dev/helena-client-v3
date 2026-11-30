@@ -84,8 +84,10 @@ export function redact(text: string): string {
 
 export async function reportTelemetry(level: TelemetryLevel, rawMessage: string, opts?: ReportTelemetryOptions): Promise<void> {
     if (!config.backendUrl) return;
-    const message = redact(rawMessage);
-    if (!takeReportSlot(level, message)) return;
+    // Dedupe with sanitized local-only text, but do not transmit error strings: SDK errors
+    // can contain prompts, generated replies, paths, contact IDs, or request bodies.
+    const safeDedupeKey = redact(rawMessage);
+    if (!takeReportSlot(level, safeDedupeKey)) return;
 
     try {
         const init: RequestInit = {
@@ -93,9 +95,8 @@ export async function reportTelemetry(level: TelemetryLevel, rawMessage: string,
             headers: { "Content-Type": "application/json", ...(opts?.token ? { Authorization: `Bearer ${opts.token}` } : {}) },
             body: JSON.stringify({
                 level,
-                message: message.slice(0, 4000),
-                stack: opts?.stack ? redact(opts.stack).slice(0, 20000) : undefined,
-                source: opts?.source ?? "client",
+                message: "Client telemetry event.",
+                source: opts?.source && /^[a-zA-Z0-9_-]{1,60}$/.test(opts.source) ? opts.source : "client",
                 appVersion: pkg.version,
                 context: { platform: process.platform, nodeVersion: process.version },
             }),
