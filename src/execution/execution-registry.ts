@@ -59,11 +59,10 @@ export class ExecutionRegistry {
 
     start(input: StartExecutionInput): ExecutionEntry {
         const correlationId = correlationIdOf(input);
-        if (this.entries.has(correlationId)) {
-            // IDs de correlação são estáveis e únicos por despacho. Um segundo `start` com o mesmo
-            // id indicaria duplicação de frame; cancela a operação antiga antes de substituí-la.
-            this.cancel(correlationId);
-        }
+        const existing = this.entries.get(correlationId);
+        // Redelivery de um despacho não é uma nova autorização para repetir a operação.
+        // Mantém a execução original e, em particular, não aborta um efeito já em andamento.
+        if (existing) return existing;
         const entry: ExecutionEntry = {
             correlationId,
             kind: input.kind,

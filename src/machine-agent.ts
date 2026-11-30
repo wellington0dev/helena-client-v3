@@ -13,6 +13,8 @@ import { patchFileConfig, DEFAULT_WHATSAPP_FILE_ACCESS, type WhatsappFileAccessS
 import { captureError, redact, reportTelemetry } from "./telemetry.ts";
 import { DurableOutbox, type OutboxHealth } from "./execution/execution-outbox.ts";
 import { ExecutionRegistry, type ExecutionTransition } from "./execution/execution-registry.ts";
+import { resolveOperationStatus } from "./execution/operation-status.ts";
+import { DurableOperationLedger } from "./execution/operation-ledger.ts";
 import { publicExecutionError, publicErrorMessage, safeExecutionDetail } from "./execution/error-redaction.ts";
 import { ProgressDelivery } from "./execution/progress-delivery.ts";
 import { isWsTicket } from "./ws-ticket.ts";
@@ -83,6 +85,22 @@ interface AgentExecBackgroundResultMessage {
     errorCode?: string;
 }
 
+interface AgentOperationQueryMessage {
+    type: "operation-query";
+    queryId: string;
+    operationId: string;
+}
+
+interface AgentOperationStatusMessage {
+    type: "operation-status";
+    queryId: string;
+    operationId: string;
+    status: "running" | "completed" | "failed" | "cancelled" | "unknown";
+    result?: unknown;
+    errorCode?: string;
+    activityId?: string;
+}
+
 interface AgentExecAckMessage {
     type: "exec-ack";
     messageType: string;
@@ -109,6 +127,7 @@ interface AgentExecRequest {
     payload: unknown;
     stream?: boolean;
     activityId?: string;
+    operationId?: string;
 }
 
 interface AgentExecBackgroundRequest {
@@ -117,13 +136,14 @@ interface AgentExecBackgroundRequest {
     capability: string;
     payload: unknown;
     activityId?: string;
+    operationId?: string;
 }
 
 interface AgentPingMessage {
     type: "ping";
 }
 
-type AgentServerEvent = AgentExecRequest | AgentExecBackgroundRequest | AgentPingMessage | AgentCancelMessage | AgentExecAckMessage;
+type AgentServerEvent = AgentExecRequest | AgentExecBackgroundRequest | AgentOperationQueryMessage | AgentPingMessage | AgentCancelMessage | AgentExecAckMessage;
 
 const RECONNECT_DELAY_MS = 5_000;
 const TIMEOUT_MS = 30_000;
@@ -408,6 +428,7 @@ export function startMachineAgent(
     const machineName = os.hostname();
     const backendWsUrl = backendUrl.replace(/^http/, "ws");
     const outbox = new DurableOutbox();
+    const operationLedger = new DurableOperationLedger();
     activeOutbox = outbox;
     let currentSocket: WebSocket | undefined;
     /** C04: automação local só é anunciada em conexão pareada (nunca no fallback JWT). */
@@ -421,6 +442,9 @@ export function startMachineAgent(
             transition.status,
             new Date(transition.at),
         );
+        if (transition.kind === "background" && transition.status === "cancelled") {
+            operationLedger.markUnknown(transition.correlationId);
+        }
         options.onExecutionTransition?.(transition);
         if (currentSocket) emitTracked(currentSocket, event, transition.correlationId);
     });
@@ -595,6 +619,11 @@ export function startMachineAgent(
             if (message.type === "exec-background") {
                 // SEM await: um comando em segundo plano pode levar minutos e não pode travar o loop.
                 void handleExecBackground(message, ws);
+                return;
+            }
+            if (message.type === "operation-query") {
+                if (!/^[A-Za-z0-9_-]{1,128}$/.test(message.queryId) || !/^[A-Za-z0-9_-]{1,128}$/.test(message.operationId)) return;
+                answerOperationQuery(message, ws);
             }
         });
 
@@ -620,9 +649,19 @@ export function startMachineAgent(
 
     async function handleExec(message: AgentExecRequest, socket: WebSocket): Promise<void> {
         const { requestId } = message;
+        if (registry.has(requestId)) return;
+        const operationId = message.operationId ?? requestId;
+        const previous = operationLedger.get(operationId);
+        if (previous) {
+            // Any unacknowledged full result is already in DurableOutbox and is replayed on connect.
+            // The operation ledger intentionally stores no stdout/stderr.
+            return;
+        }
         const activityId = message.activityId ?? `${requestId}:local`;
+        operationLedger.recordReceived(operationId, activityId);
         const controller = new AbortController();
         registry.start({ requestId, kind: "foreground", activityId, abort: () => controller.abort() });
+        operationLedger.markRunning(operationId);
         const progress = new ProgressDelivery(socket);
         try {
             let result: unknown;
@@ -630,6 +669,9 @@ export function startMachineAgent(
                 // Correção C04: `handleLocalSkillsExec` JÁ devolve um envelope `exec-result`.
                 // Reencapsulá-lo quebrava o contrato e fazia o backend rejeitar como invalid_response.
                 const envelope = await handleLocalSkillsExec(requestId, message.payload, localSkills);
+                operationLedger.complete(operationId, envelope.ok ? "completed" : "failed", {
+                    type: "exec-result", requestId, ok: envelope.ok, ...(envelope.ok ? { result: envelope.result } : { error: envelope.error }),
+                });
                 registry.finish(requestId, envelope.ok ? "completed" : "failed");
                 if (envelope.ok) {
                     emitResult(socket, { type: "exec-result", requestId, ok: true, result: envelope.result }, requestId);
@@ -645,6 +687,10 @@ export function startMachineAgent(
                 }
                 await automation.refresh();
                 const automationResult = await automation.engine.run(message.payload as Parameters<typeof automation.engine.run>[0]);
+                operationLedger.complete(operationId, automationResult.ok ? "completed" : "failed", {
+                    type: "exec-result", requestId, ok: automationResult.ok,
+                    ...(automationResult.ok ? { result: automationResult.result } : { error: automationResult.error }),
+                });
                 registry.finish(requestId, automationResult.ok ? "completed" : "failed");
                 emitResult(socket, {
                     type: "exec-result",
@@ -682,11 +728,13 @@ export function startMachineAgent(
             } else {
                 result = await dispatchCapability(message.capability, message.payload);
             }
+            operationLedger.complete(operationId, "completed", { type: "exec-result", requestId, ok: true, result });
             registry.finish(requestId, "completed");
             emitResult(socket, { type: "exec-result", requestId, ok: true, result }, requestId);
         } catch (err) {
             const publicError = publicExecutionError(err);
             const status = publicError.code === "CANCELLED" ? "cancelled" : "failed";
+            operationLedger.complete(operationId, status, { type: "exec-result", requestId, ok: false, errorCode: publicError.code });
             registry.finish(requestId, status);
             void reportTelemetry("warn", `exec falhou (${publicError.code}): ${safeExecutionDetail(err)}`, { source: "machine-agent" });
             emitResult(socket, { type: "exec-result", requestId, ok: false, error: publicErrorMessage(err), errorCode: publicError.code }, requestId);
@@ -697,23 +745,54 @@ export function startMachineAgent(
 
     async function handleExecBackground(message: AgentExecBackgroundRequest, socket: WebSocket): Promise<void> {
         const { jobId } = message;
+        const operationId = message.operationId ?? jobId;
+        const previous = operationLedger.get(operationId);
+        if (previous) {
+            return; // Known terminal or unresolved-after-restart operation: never repeat it.
+        }
+        if (registry.has(jobId)) return;
         const activityId = message.activityId ?? `${jobId}:background`;
+        operationLedger.recordReceived(operationId, activityId);
         const controller = new AbortController();
         registry.start({ jobId, kind: "background", activityId, abort: () => controller.abort() });
+        operationLedger.markRunning(operationId);
         try {
             if (message.capability !== "shell") {
                 throw new Error(`capability desconhecida: "${message.capability}"`);
             }
             const { command, cwd } = message.payload as { command: string; cwd?: string };
             const result = await runCommandInternal(command, cwd, config.backgroundShellTimeoutMinutes * 60_000, undefined, controller.signal);
+            const resultMessage: AgentExecBackgroundResultMessage = { type: "exec-background-result", jobId, ok: true, result };
+            operationLedger.complete(operationId, "completed", resultMessage as unknown as Record<string, unknown>);
             registry.finish(jobId, "completed");
-            emitResult(socket, { type: "exec-background-result", jobId, ok: true, result }, jobId);
+            emitResult(socket, resultMessage, jobId);
         } catch (err) {
             const publicError = publicExecutionError(err);
             const status = publicError.code === "CANCELLED" ? "cancelled" : "failed";
+            const resultMessage: AgentExecBackgroundResultMessage = {
+                type: "exec-background-result", jobId, ok: false,
+                error: publicErrorMessage(err), errorCode: publicError.code,
+            };
+            operationLedger.complete(operationId, status, resultMessage as unknown as Record<string, unknown>);
             registry.finish(jobId, status);
             void reportTelemetry("warn", `exec-background falhou (${publicError.code}): ${safeExecutionDetail(err)}`, { source: "machine-agent" });
-            emitResult(socket, { type: "exec-background-result", jobId, ok: false, error: publicErrorMessage(err), errorCode: publicError.code }, jobId);
+            emitResult(socket, resultMessage, jobId);
+        }
+    }
+
+    function answerOperationQuery(message: AgentOperationQueryMessage, socket: WebSocket): void {
+        const evidence = resolveOperationStatus(message.operationId, registry.get(message.operationId), outbox.pending(), operationLedger.get(message.operationId));
+        try {
+            if (socket.readyState === socket.OPEN) {
+                socket.send(JSON.stringify({
+                    type: "operation-status",
+                    queryId: message.queryId,
+                    operationId: message.operationId,
+                    ...evidence,
+                } satisfies AgentOperationStatusMessage));
+            }
+        } catch {
+            // A consulta não muda o estado da operação; o chamador pode consultar novamente.
         }
     }
 

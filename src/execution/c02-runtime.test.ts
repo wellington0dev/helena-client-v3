@@ -39,6 +39,18 @@ test("registry: concorrência — IDs distintos coexistem e finish não afeta os
     assert.equal(registry.size, 0);
 });
 
+test("registry: redelivery do mesmo operationId não aborta nem substitui operação em voo", () => {
+    const registry = new ExecutionRegistry();
+    let aborted = 0;
+    const original = registry.start({ jobId: "operation-1", kind: "background", activityId: "activity-1", abort: () => { aborted++; } });
+    const duplicate = registry.start({ jobId: "operation-1", kind: "background", activityId: "activity-1", abort: () => { aborted++; } });
+
+    assert.equal(duplicate, original);
+    assert.equal(registry.size, 1);
+    assert.equal(aborted, 0);
+    assert.equal(registry.finish("operation-1", "completed"), true);
+});
+
 test("outbox: ACK remove, replay preserva ordem e dedupe por chave estável", async () => {
     const dir = tempDir();
     const file = path.join(dir, "outbox.json");
