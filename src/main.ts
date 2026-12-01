@@ -27,6 +27,7 @@ import { startOutboundPoller } from "./outbound-poller.ts";
 import { captureError, reportError } from "./telemetry.ts";
 import { startMachineMetrics } from "./machine-metrics.ts";
 import { startMcpServer, stopMcpServer } from "./mcp-server.ts";
+import { externalChannelsDisabled } from "./local-api/lab-safety.ts";
 import { accountIdFromJwt } from "./notifications/notification-account.ts";
 import { loadActionSecret, createActionSigner } from "./notifications/notification-actions.ts";
 import { createLinuxNotificationAdapter } from "./notifications/linux-notification-adapter.ts";
@@ -200,8 +201,10 @@ function beginDevicePairing(): Promise<void> {
 function startClientRuntime(): void {
     if (clientRuntimeActive || !session?.isLoggedIn()) return;
     clientRuntimeActive = true;
-    startWhatsapp();
-    startTelegram();
+    if (!externalChannelsDisabled()) {
+        startWhatsapp();
+        startTelegram();
+    }
     startMachineConnection();
 }
 function stopClientRuntime(options: { stopChannels?: boolean; clearNotifications?: boolean; accountId?: string } = {}): void {
@@ -281,14 +284,25 @@ const localApi = startLocalApi({
     channels: {
         info: () => ({ telegramTokenSet: Boolean(config.telegramBotToken) }),
         whatsapp: {
-            start() { if (!session.isLoggedIn()) throw new Error("Faça login para conectar o WhatsApp."); startWhatsapp(); },
+            start() {
+                if (externalChannelsDisabled()) throw new Error("Canais externos desativados pelo modo de laboratório.");
+                if (!session.isLoggedIn()) throw new Error("Faça login para conectar o WhatsApp.");
+                startWhatsapp();
+            },
             stop: stopWhatsapp,
             logout: logoutWhatsapp,
         },
         telegram: {
-            start() { if (!session.isLoggedIn()) throw new Error("Faça login para conectar o Telegram."); startTelegram(); },
+            start() {
+                if (externalChannelsDisabled()) throw new Error("Canais externos desativados pelo modo de laboratório.");
+                if (!session.isLoggedIn()) throw new Error("Faça login para conectar o Telegram.");
+                startTelegram();
+            },
             stop: stopTelegram,
             async setToken(token) {
+                if (externalChannelsDisabled()) {
+                    return { ok: false, error: "Canais externos desativados pelo modo de laboratório." };
+                }
                 if (token !== "") {
                     const checked = await validateTelegramToken(token);
                     if (!checked.ok) return { ok: false, error: checked.error };
