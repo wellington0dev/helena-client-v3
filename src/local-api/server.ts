@@ -202,6 +202,9 @@ export function startLocalApi(options: LocalApiOptions): Server {
               typeof body.displayName === "string"
                 ? body.displayName
                 : undefined,
+              body.registration && typeof body.registration === "object"
+                ? body.registration as Record<string, unknown>
+                : {},
             );
         return sendJson(res, 200, result);
       } catch (error) {

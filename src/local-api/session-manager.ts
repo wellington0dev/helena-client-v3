@@ -44,7 +44,7 @@ export interface SessionManager {
     isLoggedIn(): boolean;
     hasRefreshSession(): boolean;
     login(email: string, password: string): Promise<{ user: unknown }>;
-    register(email: string, password: string, displayName?: string): Promise<{ user: unknown }>;
+    register(email: string, password: string, displayName?: string, registration?: Record<string, unknown>): Promise<{ user: unknown }>;
     /** JWT válido para um handshake WS; renova preventivamente usando o refresh token mantido pelo daemon. */
     getAccessToken(): Promise<string | undefined>;
     logout(): void;
@@ -191,7 +191,7 @@ export function createSessionManager(options: SessionManagerOptions): SessionMan
             return token;
         },
         login: (email, password) => authenticate("/auth/login", { email, password }),
-        register: (email, password, displayName) => authenticate("/auth/register", { email, password, ...(displayName ? { displayName } : {}) }),
+        register: (email, password, displayName, registration = {}) => authenticate("/auth/register", { email, password, ...(displayName ? { displayName } : {}), ...registration }),
         logout() {
             const rt = refreshToken;
             const previousAccount = accountIdFromJwt(token);
