@@ -31,6 +31,8 @@ import {
 import { AUTOMATION_CAPABILITY } from "./automation/automation-contracts.ts";
 import type { AutomationRuntime } from "./automation/automation-runtime.ts";
 import { sendWhatsappStatus } from "./channels/whatsapp.ts";
+import { configureChannelBridgeSender, type ChannelBridgeFrame } from "./channels/bridge-transport.ts";
+import { executeWorkflowSkill, WORKFLOW_SKILL_CAPABILITY } from "./automation/workflow-skill-protocol.ts";
 
 /**
  * Protocolo de `/ws/agent` no backend — mesmo wire format de
@@ -143,7 +145,15 @@ interface AgentPingMessage {
     type: "ping";
 }
 
-type AgentServerEvent = AgentExecRequest | AgentExecBackgroundRequest | AgentOperationQueryMessage | AgentPingMessage | AgentCancelMessage | AgentExecAckMessage;
+interface AgentChannelAckMessage {
+    type: "channel-ack";
+    channel: "whatsapp" | "telegram";
+    providerEventId?: string;
+    ok: boolean;
+    errorCode?: string;
+}
+
+type AgentServerEvent = AgentExecRequest | AgentExecBackgroundRequest | AgentOperationQueryMessage | AgentPingMessage | AgentCancelMessage | AgentExecAckMessage | AgentChannelAckMessage;
 
 const RECONNECT_DELAY_MS = 5_000;
 const TIMEOUT_MS = 30_000;
@@ -578,9 +588,19 @@ export function startMachineAgent(
         let watchdog: NodeJS.Timeout | undefined;
 
         ws.addEventListener("open", () => {
+            configureChannelBridgeSender((frame: ChannelBridgeFrame) => {
+                if (ws.readyState !== ws.OPEN) return false;
+                try {
+                    ws.send(JSON.stringify(frame));
+                    return true;
+                } catch {
+                    return false;
+                }
+            });
             const capabilities = [
                 ...(localSkills ? [LOCAL_SKILLS_CAPABILITY] : []),
                 ...(automation && automationPaired ? [AUTOMATION_CAPABILITY] : []),
+                ...(automationPaired ? [WORKFLOW_SKILL_CAPABILITY] : []),
                 ...CAPABILITIES,
             ];
             console.log(`[machine-agent] conectado a ${backendWsUrl} como "${machineName}" (capacidades: ${capabilities.join(", ")}).`);
@@ -664,6 +684,7 @@ export function startMachineAgent(
         });
 
         ws.addEventListener("close", (event) => {
+            if (currentSocket === ws) configureChannelBridgeSender(undefined);
             if (watchdog) {
                 clearInterval(watchdog);
                 if (socketWatchdog === watchdog) socketWatchdog = undefined;
@@ -707,7 +728,23 @@ export function startMachineAgent(
         const progress = new ProgressDelivery(socket);
         try {
             let result: unknown;
-            if (message.capability === LOCAL_SKILLS_CAPABILITY) {
+            if (message.capability === WORKFLOW_SKILL_CAPABILITY) {
+                const skillResult = executeWorkflowSkill(message.payload, operationId, os);
+                operationLedger.complete(operationId, skillResult.ok ? "completed" : "failed", {
+                    type: "exec-result",
+                    requestId,
+                    ok: skillResult.ok,
+                    ...(skillResult.ok ? { result: skillResult.result } : { errorCode: skillResult.errorCode }),
+                });
+                registry.finish(requestId, skillResult.ok ? "completed" : "failed");
+                emitResult(socket, {
+                    type: "exec-result",
+                    requestId,
+                    ok: skillResult.ok,
+                    ...(skillResult.ok ? { result: skillResult.result } : { error: skillResult.errorCode, errorCode: skillResult.errorCode }),
+                }, requestId);
+                return;
+            } else if (message.capability === LOCAL_SKILLS_CAPABILITY) {
                 // Correção C04: `handleLocalSkillsExec` JÁ devolve um envelope `exec-result`.
                 // Reencapsulá-lo quebrava o contrato e fazia o backend rejeitar como invalid_response.
                 const envelope = await handleLocalSkillsExec(requestId, message.payload, localSkills);

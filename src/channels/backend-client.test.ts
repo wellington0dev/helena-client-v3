@@ -1,6 +1,6 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { fetchPendingOutbound, sendGroupInboundMessage, sendInboundMessage } from "./backend-client.ts";
+import { fetchPendingOutbound, reportOutboundAck, sendGroupInboundMessage, sendInboundMessage } from "./backend-client.ts";
 import { configureBackendSession } from "../backend-session.ts";
 
 const originalFetch = globalThis.fetch;
@@ -120,6 +120,21 @@ test("fetchPendingOutbound: resposta não-ok lança com o status no erro", async
     useSessionFetch();
 
     await assert.rejects(() => fetchPendingOutbound(), (err: Error) => err.message.includes("401"));
+});
+
+test("reportOutboundAck: envia o estado sent sem afirmar entrega ao destinatário", async () => {
+    let capturedUrl: string | undefined;
+    let capturedBody: unknown;
+    globalThis.fetch = (async (url: string, init?: RequestInit) => {
+        capturedUrl = url;
+        capturedBody = JSON.parse(init?.body as string);
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as typeof fetch;
+    useSessionFetch();
+
+    assert.equal(await reportOutboundAck("msg-1", "sent"), true);
+    assert.equal(capturedUrl, "http://127.0.0.1:3001/channels/outbound/msg-1/ack");
+    assert.deepEqual(capturedBody, { status: "sent" });
 });
 
 test("sendGroupInboundMessage: manda pro endpoint certo com o payload de grupo (mentioned incluído)", async () => {

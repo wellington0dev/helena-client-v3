@@ -11,6 +11,7 @@ import { toWhatsappText } from "./markdown-format.ts";
 import { captureError } from "../telemetry.ts";
 import { quotedTextOf } from "./whatsapp-reply-context.ts";
 import { loadStatusRecipients, publishWhatsappStatus, saveStatusRecipient, type WhatsappStatusContent } from "./whatsapp-status.ts";
+import { channelBridgeConnected, channelBridgeDisconnected, reportChannelEvent } from "./bridge-transport.ts";
 
 const DOCUMENT_MAX_BYTES = 10 * 1024 * 1024;
 const DOCUMENT_MIME_BY_EXTENSION: Record<string, string> = {
@@ -299,6 +300,7 @@ async function downloadQuotedMedia(msg: WAMessage, sock: WASocket): Promise<
 async function handleMessage(msg: WAMessage, sock: WASocket): Promise<void> {
     const remoteJid = msg.key.remoteJid;
     if (!remoteJid || msg.key.fromMe) return;
+    reportChannelEvent("whatsapp", msg.key.id ?? undefined, remoteJid);
     if (!isJidGroup(remoteJid)) {
         const contactJid = resolvePhoneContactId(remoteJid, msg.key.senderPn);
         try {
@@ -510,11 +512,13 @@ async function connect(): Promise<void> {
         if (connection === "open") {
             console.log("[whatsapp] conectado.");
             currentSock = sock;
+            channelBridgeConnected("whatsapp", sock.user?.id);
             updateWhatsapp({ status: "connected", qrDataUrl: undefined, qrText: undefined, error: undefined });
         }
 
         if (connection === "close") {
             currentSock = undefined;
+            channelBridgeDisconnected("whatsapp");
             const statusCode = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output?.statusCode;
             if (statusCode === DisconnectReason.loggedOut) {
                 activeSock = undefined; // sessão morreu: permite `start`/`logout` pela API local sem ficar preso no guard de idempotência
@@ -615,6 +619,7 @@ export async function logoutWhatsapp(): Promise<void> {
     sock?.end(undefined);
     activeSock = undefined;
     currentSock = undefined;
+    channelBridgeDisconnected("whatsapp");
     try {
         await pendingCredsSave;
     } catch {

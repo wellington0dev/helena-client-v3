@@ -7,6 +7,7 @@ import { sendGroupInboundMessage, sendInboundMessage } from "./backend-client.ts
 import { exceedsMediaLimit, mediaTooLargeMessage } from "./media-limit.ts";
 import { toTelegramContent, toTelegramHtml, type TelegramButtonRow } from "./markdown-format.ts";
 import { captureError } from "../telemetry.ts";
+import { channelBridgeConnected, channelBridgeDisconnected, reportChannelEvent } from "./bridge-transport.ts";
 
 /** Telegram tem 3 formatos de figurinha, bem diferentes — webp (estática), TGS/Lottie (animada) e webm (vídeo). `getFile()` não devolve o mimetype certo sozinho, então infere pelas flags do próprio sticker. Exportada só pra teste (lógica pura). */
 export function stickerMimeType(sticker: { is_animated: boolean; is_video: boolean }): string {
@@ -144,6 +145,7 @@ async function handlePrivateMessage(ctx: TelegramContext): Promise<void> {
     const documentMsg = ctx.message?.document;
     if (!text && !photo && !stickerMsg && !audioFile && !documentMsg) return; // vídeo continua fora do escopo.
     if (!ctx.from) return;
+    reportChannelEvent("telegram", typeof ctx.update.update_id === "number" ? `update:${ctx.update.update_id}` : undefined, String(ctx.from.id));
 
     try {
         if (photo && exceedsMediaLimit(photo[photo.length - 1]!.file_size)) {
@@ -218,6 +220,7 @@ async function handleGroupMessage(ctx: TelegramContext): Promise<void> {
     const documentMsg = ctx.message?.document;
     const text = ctx.message?.text ?? ctx.message?.caption ?? (documentMsg ? "Leia o documento anexado." : undefined);
     if (!text || !ctx.from || !ctx.chat) return;
+    reportChannelEvent("telegram", typeof ctx.update.update_id === "number" ? `update:${ctx.update.update_id}` : undefined, String(ctx.chat.id));
 
     const mentioned = isMentioned(ctx);
     const groupId = String(ctx.chat.id);
@@ -331,6 +334,7 @@ export function startTelegram(): void {
         onStart: () => {
             console.log("[telegram] conectado.");
             currentBot = bot;
+            channelBridgeConnected("telegram", bot.botInfo?.id ? String(bot.botInfo.id) : undefined);
             updateTelegram({ status: "connected", error: undefined });
         },
     });
@@ -341,6 +345,7 @@ export async function stopTelegram(): Promise<void> {
     const bot = activeBot;
     activeBot = undefined;
     currentBot = undefined;
+    channelBridgeDisconnected("telegram");
     try {
         await bot?.stop();
     } catch (error) {

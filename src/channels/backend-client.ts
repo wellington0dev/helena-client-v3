@@ -117,6 +117,7 @@ export async function sendGroupInboundMessage(payload: GroupInboundMessagePayloa
 
 export interface PendingOutboundMessage {
     id: string;
+    workflowOperationId?: string;
     channel: "whatsapp" | "telegram";
     contactId: string;
     /** Ausente quando a mensagem é só figurinha (ver `sticker`) — sempre pelo menos um dos dois preenchido. */
@@ -146,7 +147,7 @@ export async function fetchPendingOutbound(): Promise<PendingOutboundMessage[]> 
  */
 export async function reportOutboundAck(
     id: string,
-    status: "delivered" | "failed",
+    status: "sent" | "delivered" | "failed",
     error?: string,
 ): Promise<boolean> {
     try {

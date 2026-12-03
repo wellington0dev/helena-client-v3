@@ -40,7 +40,8 @@ async function pollOnce(): Promise<void> {
     for (const message of messages) {
         try {
             await deliverOne(message);
-            await reportOutboundAck(message.id, "delivered");
+            // The bridge call confirms provider acceptance, not recipient delivery.
+            await reportOutboundAck(message.id, "sent");
         } catch (error) {
             const detail = error instanceof Error ? error.message : String(error);
             captureError("outbound-poller", `falha ao entregar mensagem (${message.channel})`, error);
