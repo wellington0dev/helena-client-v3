@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { configDir } from "../local-api/paths.ts";
+import { SystemOutboxProtector, type OutboxProtector } from "./outbox-protection.ts";
 
 /**
  * Outbox local de mensagens de conclusão do `/ws/agent`.
@@ -32,6 +33,7 @@ export interface OutboxMessage extends OutboxInput {
 
 export interface DurableOutboxOptions {
     filePath?: string;
+    protector?: OutboxProtector;
     maxEntries?: number;
     maxMessageBytes?: number;
     maxAttempts?: number;
@@ -51,6 +53,26 @@ export interface OutboxHealth {
     oldestCreatedAt?: string;
 }
 
+const MAX_PERSISTED_STDIO_CHARS = 8_000;
+const TRUNCATED_OUTPUT_MARKER = "\n[output truncated for offline delivery]";
+
+/** Keep full live delivery, but bound command output retained for offline replay. */
+export function minimizeOutboxPayload(type: string, payload: Record<string, unknown>): Record<string, unknown> {
+    if (type !== "exec-result" && type !== "exec-background-result") return payload;
+    if (!payload.result || typeof payload.result !== "object" || Array.isArray(payload.result)) return payload;
+    const result = payload.result as Record<string, unknown>;
+    let changed = false;
+    const minimized = { ...result };
+    for (const key of ["stdout", "stderr"] as const) {
+        const value = minimized[key];
+        if (typeof value === "string" && value.length > MAX_PERSISTED_STDIO_CHARS) {
+            minimized[key] = `${value.slice(0, MAX_PERSISTED_STDIO_CHARS)}${TRUNCATED_OUTPUT_MARKER}`;
+            changed = true;
+        }
+    }
+    return changed ? { ...payload, result: minimized } : payload;
+}
+
 function dedupeKeyFor(input: OutboxInput): string {
     if (input.dedupeKey) return input.dedupeKey;
     const status = typeof input.payload.status === "string" ? `:${input.payload.status}` : "";
@@ -59,6 +81,7 @@ function dedupeKeyFor(input: OutboxInput): string {
 
 export class DurableOutbox {
     private readonly filePath: string;
+    private readonly protector: OutboxProtector;
     private readonly maxEntries: number;
     private readonly maxMessageBytes: number;
     private readonly maxAttempts: number;
@@ -70,9 +93,11 @@ export class DurableOutbox {
     /** C06: contadores de runtime — reiniciam com o processo, nunca persistem conteúdo. */
     private dropped = 0;
     private expired = 0;
+    private loadedLegacyPlaintext = false;
 
     constructor(options: DurableOutboxOptions = {}) {
         this.filePath = options.filePath ?? path.join(configDir(), "execution-outbox.json");
+        this.protector = options.protector ?? new SystemOutboxProtector(`${this.filePath}.key.dpapi`);
         this.maxEntries = options.maxEntries ?? 256;
         this.maxMessageBytes = options.maxMessageBytes ?? 64 * 1024;
         this.maxAttempts = options.maxAttempts ?? 20;
@@ -84,6 +109,7 @@ export class DurableOutbox {
         this.seq = loaded.seq;
         this.purgeByAge();
         this.trim();
+        if (this.loadedLegacyPlaintext) this.persist();
     }
 
     get size(): number {
@@ -227,9 +253,23 @@ export class DurableOutbox {
             const parsed = JSON.parse(fs.readFileSync(this.filePath, "utf8")) as {
                 entries?: unknown;
                 seq?: unknown;
+                format?: unknown;
+                payload?: unknown;
             };
-            const entries = Array.isArray(parsed.entries)
-                ? parsed.entries.filter((item): item is OutboxMessage => {
+            let data: { entries?: unknown; seq?: unknown } = parsed;
+            if (parsed.format === "helena-outbox-encrypted-v1" && typeof parsed.payload === "string") {
+                const plaintext = this.protector.decrypt(parsed.payload);
+                if (!plaintext) return { entries: [], seq: 0 };
+                data = JSON.parse(plaintext) as { entries?: unknown; seq?: unknown };
+            } else if (parsed.format !== undefined) {
+                return { entries: [], seq: 0 };
+            } else {
+                // Version 1 files predate OS-backed encryption. Keep them readable for
+                // migration, then rewrite encrypted when a system credential store exists.
+                this.loadedLegacyPlaintext = true;
+            }
+            const entries = Array.isArray(data.entries)
+                ? data.entries.filter((item): item is OutboxMessage => {
                     if (!item || typeof item !== "object") return false;
                     const candidate = item as Partial<OutboxMessage>;
                     return typeof candidate.dedupeKey === "string"
@@ -239,7 +279,7 @@ export class DurableOutbox {
                         && !!candidate.payload && typeof candidate.payload === "object";
                 })
                 : [];
-            const seq = typeof parsed.seq === "number" && Number.isFinite(parsed.seq) ? parsed.seq : 0;
+            const seq = typeof data.seq === "number" && Number.isFinite(data.seq) ? data.seq : 0;
             return { entries, seq: Math.max(seq, ...entries.map((entry) => entry.seq), 0) };
         } catch {
             return { entries: [], seq: 0 };
@@ -248,9 +288,15 @@ export class DurableOutbox {
 
     private persist(): void {
         try {
-            fs.mkdirSync(path.dirname(this.filePath), { recursive: true, mode: 0o700 });
+            const plaintext = JSON.stringify({ version: 1, seq: this.seq, entries: this.entries });
+            const protectedPayload = this.protector.encrypt(plaintext);
+            // Never fall back to plaintext if the OS credential store is unavailable.
+            if (!protectedPayload) return;
+            const directory = path.dirname(this.filePath);
+            fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+            if (process.platform !== "win32") fs.chmodSync(directory, 0o700);
             const temporary = `${this.filePath}.${process.pid}.tmp`;
-            fs.writeFileSync(temporary, JSON.stringify({ version: 1, seq: this.seq, entries: this.entries }), { mode: 0o600 });
+            fs.writeFileSync(temporary, JSON.stringify({ format: "helena-outbox-encrypted-v1", payload: protectedPayload }), { mode: 0o600 });
             if (process.platform !== "win32") fs.chmodSync(temporary, 0o600);
             fs.renameSync(temporary, this.filePath);
             if (process.platform !== "win32") fs.chmodSync(this.filePath, 0o600);

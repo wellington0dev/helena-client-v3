@@ -78,22 +78,26 @@
     },
     "files": [
       "electron/**/*",
+      "assets/icons/**/*",
       "desktop-ui/dist/**/*",
       "dist-desktop/**/*",
       "package.json"
     ],
     "linux": {
+      "icon": "assets/icons/helena-icon.png",
       "target": [
         "AppImage"
       ],
       "category": "Utility"
     },
     "win": {
+      "icon": "assets/icons/helena-icon.ico",
       "target": [
         "nsis"
       ]
     },
     "mac": {
+      "icon": "assets/icons/helena-icon.icns",
       "target": [
         "dmg"
       ]

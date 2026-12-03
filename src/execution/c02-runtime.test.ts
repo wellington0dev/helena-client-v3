@@ -3,16 +3,19 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { DurableOutbox } from "./execution-outbox.ts";
+import { DurableOutbox, minimizeOutboxPayload } from "./execution-outbox.ts";
 import { ExecutionRegistry } from "./execution-registry.ts";
 import { publicExecutionError, publicErrorMessage, safeExecutionDetail } from "./error-redaction.ts";
 import { IncrementalTextReader } from "./incremental-reader.ts";
 import { ProgressDelivery } from "./progress-delivery.ts";
 import { isWsTicket } from "../ws-ticket.ts";
+import { AesGcmOutboxProtector } from "./outbox-protection.ts";
 
 function tempDir(): string {
     return fs.mkdtempSync(path.join(os.tmpdir(), "helena-c02-"));
 }
+
+const testProtector = new AesGcmOutboxProtector(() => Buffer.alloc(32, 7));
 
 test("registry: cancel chama o abort real e publica transição terminal", () => {
     const events: string[] = [];
@@ -54,7 +57,7 @@ test("registry: redelivery do mesmo operationId não aborta nem substitui opera�
 test("outbox: ACK remove, replay preserva ordem e dedupe por chave estável", async () => {
     const dir = tempDir();
     const file = path.join(dir, "outbox.json");
-    const outbox = new DurableOutbox({ filePath: file });
+    const outbox = new DurableOutbox({ filePath: file, protector: testProtector });
     outbox.enqueue({ type: "exec-result", correlationId: "r1", payload: { requestId: "r1", ok: true } });
     outbox.enqueue({ type: "exec-activity", correlationId: "r1", payload: { requestId: "r1", status: "completed" } });
     outbox.enqueue({ type: "exec-result", correlationId: "r1", payload: { requestId: "r1", ok: true } });
@@ -69,12 +72,73 @@ test("outbox: ACK remove, replay preserva ordem e dedupe por chave estável", as
     assert.equal(outbox.size, 1);
 });
 
+test("outbox sensível é cifrado antes de persistir e pode ser recuperado após reinício", () => {
+    const dir = tempDir();
+    const file = path.join(dir, "protected-outbox.json");
+    const outbox = new DurableOutbox({ filePath: file, protector: testProtector });
+    outbox.enqueue({
+        type: "exec-result",
+        correlationId: "request-secret",
+        payload: { requestId: "request-secret", ok: true, result: { stdout: "sensitive stdout" } },
+    });
+
+    const onDisk = fs.readFileSync(file, "utf8");
+    assert.equal(onDisk.includes("sensitive stdout"), false);
+    assert.deepEqual(new DurableOutbox({ filePath: file, protector: testProtector }).pending()[0]?.payload.result, { stdout: "sensitive stdout" });
+});
+
+test("outbox legado v1 é migrado para envelope cifrado ao abrir com credencial do SO", () => {
+    const dir = tempDir();
+    const file = path.join(dir, "legacy-outbox.json");
+    fs.writeFileSync(file, JSON.stringify({
+        version: 1,
+        seq: 1,
+        entries: [{
+            type: "exec-result", correlationId: "legacy-1",
+            payload: { requestId: "legacy-1", result: { stdout: "legacy output" } },
+            dedupeKey: "exec-result:legacy-1", seq: 1, createdAt: new Date().toISOString(), attempts: 0,
+        }],
+    }));
+
+    const migrated = new DurableOutbox({ filePath: file, protector: testProtector });
+
+    assert.equal(migrated.pending().length, 1);
+    assert.equal(fs.readFileSync(file, "utf8").includes("legacy output"), false);
+    assert.deepEqual(new DurableOutbox({ filePath: file, protector: testProtector }).pending()[0]?.payload.result, { stdout: "legacy output" });
+});
+
+test("outbox não persiste resultados em claro se o armazenamento seguro do SO não estiver disponível", () => {
+    const dir = tempDir();
+    const file = path.join(dir, "unprotected-outbox.json");
+    const outbox = new DurableOutbox({
+        filePath: file,
+        protector: new AesGcmOutboxProtector(() => undefined),
+    });
+
+    outbox.enqueue({
+        type: "exec-result",
+        correlationId: "request-secret",
+        payload: { requestId: "request-secret", ok: true, result: { stdout: "must not hit disk" } },
+    });
+
+    assert.equal(fs.existsSync(file), false);
+    assert.equal(outbox.pending().length, 1, "continua entregável em memória durante o processo atual");
+});
+
+test("outbox limita stdout/stderr retidos sem alterar a mensagem viva", () => {
+    const live = { requestId: "r", ok: true, result: { stdout: "x".repeat(9_000), stderr: "", code: 0 } };
+    const stored = minimizeOutboxPayload("exec-result", live);
+    assert.equal((stored.result as { stdout: string }).stdout.length < 9_000, true);
+    assert.match((stored.result as { stdout: string }).stdout, /truncated for offline delivery/);
+    assert.equal((live.result.stdout).length, 9_000);
+});
+
 test("outbox: sobrevive ao reinício do processo e expira tentativas", async () => {
     const dir = tempDir();
     const file = path.join(dir, "outbox.json");
-    const first = new DurableOutbox({ filePath: file, maxAttempts: 2 });
+    const first = new DurableOutbox({ filePath: file, maxAttempts: 2, protector: testProtector });
     first.enqueue({ type: "exec-result", correlationId: "r2", payload: { requestId: "r2", ok: false } });
-    const restarted = new DurableOutbox({ filePath: file, maxAttempts: 2 });
+    const restarted = new DurableOutbox({ filePath: file, maxAttempts: 2, protector: testProtector });
     assert.equal(restarted.size, 1, "estado persistido após reinício");
     let sends = 0;
     await restarted.replay(() => { sends++; return false; });
@@ -88,7 +152,7 @@ test("outbox: sobrevive ao reinício do processo e expira tentativas", async () 
 
 test("outbox: limite de tamanho e limite de retenção", () => {
     const dir = tempDir();
-    const outbox = new DurableOutbox({ filePath: path.join(dir, "o.json"), maxMessageBytes: 64, maxEntries: 2 });
+    const outbox = new DurableOutbox({ filePath: path.join(dir, "o.json"), maxMessageBytes: 64, maxEntries: 2, protector: testProtector });
     const tooBig = outbox.enqueue({ type: "exec-result", correlationId: "big", payload: { requestId: "big", result: "x".repeat(500) } });
     assert.equal(tooBig.seq, -1, "payload gigante nunca entra no wire");
     for (const id of ["a", "b", "c"]) {
@@ -103,7 +167,7 @@ test("C06 outbox: reenqueue zera tentativas, expirados persistem com fila não v
     const file = path.join(dir, "o.json");
     let clock = Date.parse("2026-11-22T12:00:00.000Z");
     const now = () => new Date(clock);
-    const outbox = new DurableOutbox({ filePath: file, maxAttempts: 2, maxAgeMs: 60_000, now });
+    const outbox = new DurableOutbox({ filePath: file, maxAttempts: 2, maxAgeMs: 60_000, now, protector: testProtector });
 
     outbox.enqueue({ type: "exec-result", correlationId: "a", payload: { ok: true } });
     outbox.enqueue({ type: "exec-result", correlationId: "b", payload: { ok: true } });
@@ -116,7 +180,7 @@ test("C06 outbox: reenqueue zera tentativas, expirados persistem com fila não v
     // 'b' estourou as tentativas; 'a' segue pendente. A remoção de 'b' precisa sobreviver ao restart.
     const replay = await outbox.replay(() => false);
     assert.equal(replay.expired, 1);
-    const restarted = new DurableOutbox({ filePath: file, maxAttempts: 2, maxAgeMs: 60_000, now });
+    const restarted = new DurableOutbox({ filePath: file, maxAttempts: 2, maxAgeMs: 60_000, now, protector: testProtector });
     assert.deepEqual(restarted.pending().map((m) => m.correlationId), ["a"], "expirado não volta após restart com fila não vazia");
 
     // TTL: após 60 s o pendente restante também expira.
@@ -128,7 +192,7 @@ test("C06 outbox: reenqueue zera tentativas, expirados persistem com fila não v
     const big = restarted.enqueue({ type: "exec-result", correlationId: "big", payload: { x: "y".repeat(100) } });
     // maxMessageBytes default é 64 KiB; força queda com teto explícito em outro outbox.
     assert.equal(big.seq > 0, true);
-    const capped = new DurableOutbox({ filePath: path.join(dir, "capped.json"), maxMessageBytes: 16 });
+    const capped = new DurableOutbox({ filePath: path.join(dir, "capped.json"), maxMessageBytes: 16, protector: testProtector });
     const dropped = capped.enqueue({ type: "exec-result", correlationId: "big", payload: { x: "y".repeat(100) } });
     assert.equal(dropped.seq, -1);
     assert.equal(capped.health().dropped, 1);
@@ -145,6 +209,7 @@ test("C06 outbox: teto agregado de bytes preserva as mensagens mais recentes", (
         maxEntries: 100,
         maxMessageBytes: 512,
         maxAggregateBytes: 100,
+        protector: testProtector,
         maxAgeMs: 0,
     });
     for (let i = 0; i < 5; i++) {

@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <title>Helena — olhos com prancheta</title>
+  <rect width="512" height="512" rx="112" fill="#6d4bd6"/>
+  <g fill="none" stroke="#fff" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M145 265c-31 4-48 25-47 55" stroke-width="20"/>
+    <path d="M367 265c31 4 48 25 47 55" stroke-width="20"/>
+  </g>
+  <g fill="#fff">
+    <circle cx="98" cy="324" r="20"/>
+    <circle cx="414" cy="324" r="20"/>
+    <rect x="116" y="169" width="280" height="272" rx="36"/>
+    <rect x="208" y="143" width="96" height="51" rx="17"/>
+    <ellipse cx="207" cy="168" rx="47" ry="57"/>
+    <ellipse cx="305" cy="168" rx="47" ry="57"/>
+  </g>
+  <g fill="#6d4bd6">
+    <circle cx="219" cy="176" r="12"/>
+    <circle cx="293" cy="176" r="12"/>
+    <rect x="169" y="255" width="174" height="13" rx="6.5"/>
+    <rect x="190" y="303" width="153" height="13" rx="6.5"/>
+    <rect x="190" y="351" width="112" height="13" rx="6.5"/>
+    <path d="m159 299 10 10 18-22 9 7-26 31-18-18z"/>
+  </g>
+</svg>

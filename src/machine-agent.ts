@@ -11,7 +11,7 @@ import { mcpCallTool, mcpListTools } from "./mcp-connection-client.ts";
 import { updateMachineAgent } from "./local-api/status-bus.ts";
 import { patchFileConfig, DEFAULT_WHATSAPP_FILE_ACCESS, type WhatsappFileAccessSettings } from "./local-api/config-store.ts";
 import { captureError, redact, reportTelemetry } from "./telemetry.ts";
-import { DurableOutbox, type OutboxHealth } from "./execution/execution-outbox.ts";
+import { DurableOutbox, minimizeOutboxPayload, type OutboxHealth } from "./execution/execution-outbox.ts";
 import { ExecutionRegistry, type ExecutionTransition } from "./execution/execution-registry.ts";
 import { resolveOperationStatus } from "./execution/operation-status.ts";
 import { DurableOperationLedger } from "./execution/operation-ledger.ts";
@@ -469,7 +469,7 @@ export function startMachineAgent(
 
     function emitTracked(target: WebSocket, message: AgentClientMessage, correlationId: string): void {
         const payload = message as unknown as Record<string, unknown>;
-        const queued = outbox.enqueue({ type: message.type, correlationId, payload });
+        const queued = outbox.enqueue({ type: message.type, correlationId, payload: minimizeOutboxPayload(message.type, payload) });
         // C06: seq:-1 = payload acima do teto, NÃO entrou no outbox. Antes era perda silenciosa
         // da conclusão de uma operação já autorizada/executada; agora é relatada e contabilizada.
         if (queued.seq < 0) {

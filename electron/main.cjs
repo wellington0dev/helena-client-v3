@@ -217,6 +217,7 @@ function createWindow() {
     minWidth: 760,
     minHeight: 580,
     title: "Helena",
+    icon: path.join(__dirname, "..", "assets", "icons", "helena-icon.png"),
     backgroundColor: "#f7f7f8",
     show: false,
     webPreferences: {
