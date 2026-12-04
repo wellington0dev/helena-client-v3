@@ -1,6 +1,16 @@
 const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("helena", {
+  platform: Object.freeze({
+    name: "electron",
+    bridgeVersion: 1,
+    capabilities: Object.freeze([
+      "authenticated-local-api",
+      "status-events",
+      "notification-navigation",
+      "open-external",
+    ]),
+  }),
   request: (path, options) =>
     ipcRenderer.invoke("helena:request", path, options),
   openExternal: (url) => ipcRenderer.invoke("helena:open-external", url),

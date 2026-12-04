@@ -74,11 +74,20 @@ async function main() {
     }
 
     run(process.execPath, ['scripts/build-desktop-daemon.mjs']);
-    run(process.execPath, ['scripts/build-desktop-ui.mjs']);
+    run(process.execPath, [
+      'scripts/build-desktop-ui.mjs',
+      '--configuration',
+      'production',
+    ]);
 
     const builder = path.join(root, 'node_modules', '.bin', process.platform === 'win32' ? 'electron-builder.cmd' : 'electron-builder');
     const target = platform === 'linux' ? ['--linux', 'AppImage'] : ['--win', 'nsis'];
     run(builder, target);
+    run(process.execPath, [
+      'scripts/verify-desktop-ui.mjs',
+      '--platform',
+      platform === 'windows' ? 'windows' : 'linux',
+    ]);
   } finally {
     // Nunca deixar a URL de teste vazada para o desenvolvimento local.
     if (original !== null) await writeFile(configPath, original);

@@ -2,12 +2,27 @@ const { app, BrowserWindow, ipcMain, shell } = require("electron");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { fileURLToPath } = require("node:url");
+const {
+  isAllowedRendererUrl,
+  isAllowedApiRequest,
+  isValidApiOptions,
+  isAllowedExternalUrl,
+} = require("./security.cjs");
 const DEV_URL = "http://127.0.0.1:4200";
 const isDev = process.argv.includes("--dev");
 let mainWindow;
 let ownsDaemon = false;
 let statusSocket;
+let quitRequested = false;
+
+function requestQuit() {
+  if (quitRequested) return;
+  quitRequested = true;
+  app.quit();
+}
+
+process.on("SIGTERM", requestQuit);
+process.on("SIGINT", requestQuit);
 
 function localConfigDir() {
   if (process.env.HELENA_CONFIG_DIR) return process.env.HELENA_CONFIG_DIR;
@@ -140,40 +155,52 @@ function bundledUiRoot() {
   return path.resolve(__dirname, "..", "desktop-ui", "dist");
 }
 
-/** C06: origem IPC autorizada = origem do app, nao qualquer file:// ou prefixo de URL. */
-function isAllowedRendererUrl(raw) {
-  if (isDev) {
-    try { return new URL(raw).origin === new URL(DEV_URL).origin; }
-    catch { return false; }
-  }
-  if (!raw.startsWith("file://")) return false;
+function logFrontendBuildIdentity() {
   try {
-    const filePath = fileURLToPath(raw);
-    const root = bundledUiRoot();
-    return filePath === path.join(root, "index.html") || filePath.startsWith(root + path.sep);
-  } catch { return false; }
+    const manifest = JSON.parse(
+      fs.readFileSync(
+        path.join(bundledUiRoot(), "build-manifest.json"),
+        "utf8",
+      ),
+    );
+    console.info(
+      `[Helena] frontend build ${manifest.assets.sha256} ` +
+        `(revision ${manifest.frontend.revision ?? "unknown"}, ` +
+        `${manifest.frontend.configuration})`,
+    );
+  } catch (error) {
+    console.warn("[Helena] frontend build manifest unavailable.", error);
+  }
+}
+
+function rendererUrlAllowed(raw) {
+  return isAllowedRendererUrl(raw, {
+    isDev,
+    devUrl: DEV_URL,
+    uiRoot: bundledUiRoot(),
+  });
 }
 
 function senderIsTrusted(event) {
   const url = event.senderFrame?.url ?? "";
   return (
     event.senderFrame === event.sender.mainFrame &&
-    isAllowedRendererUrl(url)
+    rendererUrlAllowed(url)
   );
 }
 
 ipcMain.handle("helena:request", async (event, requestPath, options = {}) => {
   if (!senderIsTrusted(event)) throw new Error("Origem IPC não autorizada.");
+  const method =
+    options && typeof options === "object" && !Array.isArray(options)
+      ? options.method ?? "GET"
+      : undefined;
   if (
-    typeof requestPath !== "string" ||
-    !requestPath.startsWith("/v1/") ||
-    requestPath.includes("..")
+    !isAllowedApiRequest(requestPath, method) ||
+    !isValidApiOptions(options, method)
   ) {
-    throw new Error("Rota local inválida.");
+    throw new Error("Rota ou método local não permitido.");
   }
-  const method = options.method ?? "GET";
-  if (!["GET", "POST", "PUT", "PATCH", "DELETE"].includes(method))
-    throw new Error("Método não permitido.");
   const response = await fetch(
     `http://127.0.0.1:${localPort()}${requestPath}`,
     {
@@ -204,9 +231,9 @@ ipcMain.handle("helena:request", async (event, requestPath, options = {}) => {
 
 ipcMain.handle("helena:open-external", async (event, target) => {
   if (!senderIsTrusted(event)) throw new Error("Origem IPC não autorizada.");
+  if (!isAllowedExternalUrl(target)) throw new Error("Endereço externo inválido.");
   let url;
-  try { url = new URL(target); } catch { throw new Error("Endereço inválido."); }
-  if (url.protocol !== "https:") throw new Error("Só é permitido abrir endereços HTTPS.");
+  url = new URL(target);
   await shell.openExternal(url.toString());
 });
 
@@ -249,6 +276,7 @@ function createWindow() {
 app.whenReady().then(async () => {
   try {
     await startBackend();
+    logFrontendBuildIdentity();
     createWindow();
     connectStatusEvents();
   } catch (error) {
@@ -269,6 +297,7 @@ app.on("activate", () => {
   }
 });
 app.on("before-quit", () => {
+  quitRequested = true;
   statusSocket?.close();
   if (ownsDaemon) process.emit("SIGTERM");
 });
